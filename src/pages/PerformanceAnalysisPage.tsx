@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, Save, Upload } from 'lucide-react';
 import { type ChangeEvent, type FormEvent, useEffect, useState } from 'react';
+import { ValidationWarningBadge } from '../components/ValidationWarningBadge.tsx';
 import { api } from '../lib/api.ts';
 import type {
   AppSettings,
@@ -98,9 +99,15 @@ export function PerformanceAnalysisPage({ onOpenStudent }: PerformanceAnalysisPa
     reader.readAsDataURL(file);
   };
 
+  const validationFlaggedStudents = evaluations.filter(
+    (e) =>
+      e.validationStatus === 'Flagged' ||
+      e.validationStatus === 'Incomplete' ||
+      (e.validationIssues?.length ?? 0) > 0
+  );
+
   const flaggedStudents = evaluations.filter(
     (e) =>
-      e.isIncomplete ||
       e.descriptive.absentSubjects.length > 0 ||
       e.insights.descriptiveVsAssignmentGaps.length > 0 ||
       (e.attendance.percentage !== null && e.attendance.percentage < 75)
@@ -267,11 +274,80 @@ export function PerformanceAnalysisPage({ onOpenStudent }: PerformanceAnalysisPa
         </div>
       </form>
 
-      {/* Audit & Verification Ledger */}
+      {/* Data Validation & Flagged Students Audit */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200">
           <h2 className="font-display text-base font-semibold text-[#0C1B3A]">
-            Verification & Academic Risk Audit ({flaggedStudents.length} Students Flagged)
+            Flagged Students &amp; Data Validation ({validationFlaggedStudents.length} Flagged / Incomplete)
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Driven strictly by dataset validation and completeness checks (marks &gt; max, attendance &gt; total classes, missing Hall Ticket Numbers, section mismatches, or missing datasets). Low academic marks alone never flag a student.
+          </p>
+        </div>
+
+        {loading ? (
+          <div className="p-8 text-center text-sm text-slate-500">Running validation checks...</div>
+        ) : validationFlaggedStudents.length === 0 ? (
+          <div className="p-8 text-center text-sm text-slate-500">
+            {settings
+              ? 'All active student records passed data validation with zero missing or conflicting entries.'
+              : 'No data available.'}
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <tr>
+                  <th className="py-3 px-4">Hall Ticket No</th>
+                  <th className="py-3 px-3">Section</th>
+                  <th className="py-3 px-3">Validation Status</th>
+                  <th className="py-3 px-3 text-right">Overall</th>
+                  <th className="py-3 px-4">Detected Issues (Click warning for full details)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {validationFlaggedStudents.map((ev) => (
+                  <tr
+                    key={ev.student.hallTicketNo}
+                    onClick={() => onOpenStudent(ev.student.hallTicketNo)}
+                    className="hover:bg-slate-50 cursor-pointer"
+                  >
+                    <td className="py-2.5 px-4">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-semibold text-[#1D4ED8] tabular-nums">
+                          {ev.student.hallTicketNo}
+                        </span>
+                        <ValidationWarningBadge evaluation={ev} />
+                      </div>
+                      {ev.student.fullName && (
+                        <div className="text-[11px] text-slate-500">{ev.student.fullName}</div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-slate-600">
+                      {ev.student.section || 'Missing'}
+                    </td>
+                    <td className="py-2.5 px-3 font-semibold text-amber-800">
+                      {ev.validationStatus ?? (ev.isIncomplete ? 'Incomplete' : 'Flagged')}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {ev.overallScore !== null ? `${ev.overallScore}%` : '—'}
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-700">
+                      {(ev.validationIssues ?? []).map((i) => i.shortReason).join(' · ')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Academic Risk Audit Ledger */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200">
+          <h2 className="font-display text-base font-semibold text-[#0C1B3A]">
+            Academic Risk Indicators ({flaggedStudents.length} Students)
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             Highlights absent exams, low attendance (&lt;75%), and descriptive-vs-assignment performance gaps (&ge;20%).

@@ -32,6 +32,7 @@ export interface StudentRecord {
   semester: string;
   section: string;
   academicBatch: string;
+  source?: 'dataset' | 'master' | 'manual';
   createdAt: string;
   updatedAt: string;
 }
@@ -42,9 +43,15 @@ export interface AcademicMetadata {
   year: string;
   semester: string;
   section: string;
+  sectionMissing?: boolean;
   assessmentName: string;
   attendancePeriod?: string;
   rawHeaderText?: string;
+  missingHallTicketIssues?: Array<{
+    rowIndex: number;
+    section?: string;
+    sampleValues: string[];
+  }>;
 }
 
 export interface MarkRecord {
@@ -167,6 +174,69 @@ export interface SubjectComparison {
   descriptorGap: number | null;
 }
 
+export interface SemesterEvaluation {
+  semester: string;
+  year?: string;
+  descriptive: {
+    available: boolean;
+    obtained: number;
+    max: number;
+    percentage: number | null;
+    assessments: string[];
+    subjectCount: number;
+    absentSubjects: string[];
+  };
+  assignment: {
+    available: boolean;
+    obtained: number;
+    max: number;
+    percentage: number | null;
+    assessments: string[];
+    subjectCount: number;
+  };
+  attendance: {
+    available: boolean;
+    baseAttended: number;
+    withBracketAttended: number;
+    totalClasses: number;
+    percentage: number | null;
+    periods: string[];
+  };
+  overallScore: number | null;
+  category: PerformanceCategory;
+  isIncomplete: boolean;
+  missingComponents: string[];
+  subjects: SubjectComparison[];
+}
+
+export type ValidationStatus = 'Valid' | 'Incomplete' | 'Flagged';
+
+export interface StudentValidationIssue {
+  code:
+    | 'MARKS_EXCEED_MAX'
+    | 'MARKS_NEGATIVE'
+    | 'ATTENDANCE_EXCEEDS_TOTAL'
+    | 'ATTENDANCE_DISCREPANCY'
+    | 'MARKS_DISCREPANCY'
+    | 'MISSING_HALL_TICKET'
+    | 'SECTION_MISMATCH'
+    | 'MISSING_SECTION'
+    | 'CONFLICTING_RECORDS'
+    | 'MISSING_DESCRIPTIVE'
+    | 'MISSING_ASSIGNMENT'
+    | 'MISSING_ATTENDANCE'
+    | 'INVALID_CELL_FORMAT';
+  severity: 'flagged' | 'incomplete';
+  shortReason: string;
+  explanation: string;
+  datasetCategory: DatasetCategory | 'cross-dataset';
+  datasetName?: string;
+  uploadFileId?: string;
+  subjectCode?: string;
+  subjectName?: string;
+  originalValue?: string;
+}
+
 export interface StudentPerformanceEvaluation {
   student: StudentRecord;
   descriptive: {
@@ -211,9 +281,12 @@ export interface StudentPerformanceEvaluation {
   category: PerformanceCategory;
   isIncomplete: boolean;
   missingComponents: string[];
+  validationStatus?: ValidationStatus;
+  validationIssues?: StudentValidationIssue[];
   effectiveWeights: EvaluationWeights;
   configuredWeights: EvaluationWeights;
   subjects: SubjectComparison[];
+  semesterBreakdown?: SemesterEvaluation[];
   insights: {
     strongSubjects: string[];
     weakSubjects: string[];
@@ -324,6 +397,8 @@ export interface ClassAnalyticsSummary {
   lowAttendanceCount: number;
   weakAcademicCount: number;
   incompleteCount: number;
+  flaggedStudentCount?: number;
+  validStudentCount?: number;
   bracketedAttendanceStudentCount: number;
   discrepancyStudentCount: number;
   subjectAverages: ClassSubjectAverage[];
@@ -339,6 +414,9 @@ export interface ClassAnalyticsSummary {
 export interface ParsedPreviewRow {
   rowIndex: number;
   hallTicketNo: string;
+  section?: string;
+  semester?: string;
+  sectionMissing?: boolean;
   subjects: Record<
     string,
     {
@@ -370,7 +448,7 @@ export interface ParsedPreviewRow {
 
 export interface ColumnMappingSuggestion {
   sourceHeader: string;
-  detectedRole: 'serial' | 'student_id' | 'subject' | 'total' | 'percentage' | 'name' | 'email' | 'ignore';
+  detectedRole: 'serial' | 'student_id' | 'section' | 'semester' | 'subject' | 'total' | 'percentage' | 'name' | 'email' | 'ignore';
   subjectCode?: string;
   subjectName?: string;
   maxMarks?: number;
@@ -395,10 +473,58 @@ export interface ParsedDatasetPreview {
     absentCells: number;
     bracketedCells: number;
     discrepancyRows: number;
+    missingSectionRows?: number;
+    missingHallTicketRows?: number;
+    exceedingLimitCells?: number;
     duplicateWarning?: string;
   };
   validationMessages: Array<{
     level: 'info' | 'warning' | 'error';
     message: string;
   }>;
+}
+
+export interface AvailableSectionInfo {
+  sectionKey: string;
+  label: string;
+  studentCount: number;
+  semesters: string[];
+  departments: string[];
+  years: string[];
+  validCount?: number;
+  incompleteCount?: number;
+  flaggedCount?: number;
+}
+
+export interface SectionReviewIssue {
+  hallTicketNo: string;
+  fullName?: string;
+  issueType: 'missing' | 'conflict';
+  studentSection: string;
+  descriptiveSections: string[];
+  assignmentSections: string[];
+  attendanceSections: string[];
+  message: string;
+}
+
+export interface SectionSemesterSummary {
+  semester: string;
+  analytics: ClassAnalyticsSummary;
+}
+
+export interface SectionWiseReportData {
+  sectionKey: string;
+  label: string;
+  analytics: ClassAnalyticsSummary;
+  evaluations: StudentPerformanceEvaluation[];
+  semesterSummaries: SectionSemesterSummary[];
+  recommendations: ClassAIReportContent;
+  cachedReportId?: string;
+}
+
+export interface SectionWiseOverviewResponse {
+  availableSections: AvailableSectionInfo[];
+  sectionIssues: SectionReviewIssue[];
+  selectedSection: SectionWiseReportData | null;
+  settings: AppSettings;
 }

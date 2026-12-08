@@ -13,6 +13,7 @@ import type {
   ParsedDatasetPreview,
   ParsedPreviewRow,
 } from '../../src/types/academic.ts';
+import { formatSectionLabel, normalizeSectionValue } from './performanceEngine.ts';
 
 // Known subject dictionary for intelligent recognition across varied templates
 const KNOWN_SUBJECTS: Array<{ code: string; shortName: string; aliases: string[] }> = [
@@ -106,6 +107,12 @@ export function detectColumnRole(
   if (/^(email|email\s*id|e-?mail|mail)$/.test(lower)) {
     return { sourceHeader: clean, detectedRole: 'email', confidence: 'high' };
   }
+  if (/^(sec(tion)?|class\s*sec(tion)?|div(ision)?|batch\s*sec(tion)?)$/.test(lower)) {
+    return { sourceHeader: clean, detectedRole: 'section', confidence: 'high' };
+  }
+  if (/^(sem(ester)?)$/.test(lower)) {
+    return { sourceHeader: clean, detectedRole: 'semester', confidence: 'high' };
+  }
 
   if (category === 'students') {
     return { sourceHeader: clean, detectedRole: 'ignore', confidence: 'low' };
@@ -162,10 +169,8 @@ export function extractAcademicMetadata(
   let branch = branchMatch ? branchMatch[1].trim().toUpperCase() : 'COMPUTER SCIENCE AND ENGINEERING';
   if (branch === 'CSE') branch = 'COMPUTER SCIENCE AND ENGINEERING';
 
-  let section = secMatch ? secMatch[1].trim().toUpperCase() : 'III';
-  if (section === '3') section = 'III';
-  if (section === '2') section = 'II';
-  if (section === '1') section = 'I';
+  const section = secMatch ? normalizeSectionValue(secMatch[1]) : '';
+  const sectionMissing = !section;
 
   let assessmentName = 'Internal Assessment';
   if (category === 'descriptive') {
@@ -192,6 +197,7 @@ export function extractAcademicMetadata(
     year: yearMatch ? yearMatch[1].toUpperCase() : 'III',
     semester: semMatch ? semMatch[1].toUpperCase() : 'I',
     section,
+    sectionMissing,
     assessmentName,
     attendancePeriod: dateMatch ? dateMatch[1].replace(/\s+/g, ' ') : undefined,
     rawHeaderText: text.slice(0, 300),
@@ -208,6 +214,8 @@ function parseMarkCell(rawInput: string, maxMarks: number) {
       maxMarks,
       percentage: null,
       status: 'missing' as const,
+      exceedsMax: false,
+      isNegative: false,
     };
   }
   if (/^(a|ab|abs|absent)$/i.test(raw)) {
@@ -217,6 +225,23 @@ function parseMarkCell(rawInput: string, maxMarks: number) {
       maxMarks,
       percentage: null,
       status: 'absent' as const,
+      exceedsMax: false,
+      isNegative: false,
+    };
+  }
+  const fracMatch = raw.match(/^(-?\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
+  if (fracMatch) {
+    const num = Number(fracMatch[1]);
+    const cellMax = Number(fracMatch[2]);
+    const effMax = cellMax > 0 ? cellMax : maxMarks;
+    return {
+      rawValue: raw,
+      numericValue: num,
+      maxMarks: effMax,
+      percentage: effMax > 0 ? round2((num / effMax) * 100) : null,
+      status: 'present' as const,
+      exceedsMax: effMax > 0 && num > effMax,
+      isNegative: num < 0,
     };
   }
   const num = Number(raw);
@@ -227,6 +252,8 @@ function parseMarkCell(rawInput: string, maxMarks: number) {
       maxMarks,
       percentage: maxMarks > 0 ? round2((num / maxMarks) * 100) : null,
       status: 'present' as const,
+      exceedsMax: maxMarks > 0 && num > maxMarks,
+      isNegative: num < 0,
     };
   }
   return {
@@ -235,6 +262,8 @@ function parseMarkCell(rawInput: string, maxMarks: number) {
     maxMarks,
     percentage: null,
     status: 'missing' as const,
+    exceedsMax: false,
+    isNegative: false,
   };
 }
 
@@ -257,7 +286,7 @@ export function parseAttendanceCell(rawInput: string) {
     };
   }
 
-  // Match e.g. "9(3) / 18" or "161(14)/203" or "15 / 18"
+  // Match e.g. "9(3) / 18" or "161(14)/203" or "15 / 18" or "20 / 18"
   const match = raw.match(/^(\d+(?:\.\d+)?)\s*(?:\(\s*(\d+(?:\.\d+)?)\s*\))?\s*\/\s*(\d+(?:\.\d+)?)$/);
   if (match) {
     const attended = Number(match[1]);
@@ -266,6 +295,7 @@ export function parseAttendanceCell(rawInput: string) {
     const hasBracket = bracketed !== null;
     const effectiveAttended = attended + (bracketed ?? 0);
     const pct = total > 0 ? round2((effectiveAttended / total) * 100) : null;
+    const exceedsTotal = total > 0 ? effectiveAttended > total : effectiveAttended > 0;
     return {
       rawValue: raw,
       classesAttended: attended,
@@ -275,7 +305,7 @@ export function parseAttendanceCell(rawInput: string) {
       percentage: pct,
       status: 'present' as const,
       hasBracketedValue: hasBracket,
-      verificationFlagged: false,
+      verificationFlagged: exceedsTotal,
     };
   }
 
@@ -1245,10 +1275,15 @@ export function buildPreviewFromGrid(params: {
   } = params;
 
   const extractedMeta = extractAcademicMetadata(rawMetadataText, category, fileName);
+  const customSectionNormalized =
+    customMetadata?.section !== undefined ? normalizeSectionValue(customMetadata.section) : undefined;
   const academicMetadata: AcademicMetadata = {
     ...extractedMeta,
     ...customMetadata,
+    section:
+      customSectionNormalized !== undefined ? customSectionNormalized : extractedMeta.section,
   };
+  academicMetadata.sectionMissing = !academicMetadata.section;
 
   const columns: ColumnMappingSuggestion[] =
     customColumns && customColumns.length === headers.length
@@ -1275,6 +1310,8 @@ export function buildPreviewFromGrid(params: {
 
   const totalColIdx = columns.findIndex((c) => c.detectedRole === 'total');
   const pctColIdx = columns.findIndex((c) => c.detectedRole === 'percentage');
+  const secColIdx = columns.findIndex((c) => c.detectedRole === 'section');
+  const semColIdx = columns.findIndex((c) => c.detectedRole === 'semester');
 
   const parsedRows: ParsedPreviewRow[] = [];
   let matchedStudents = 0;
@@ -1283,12 +1320,54 @@ export function buildPreviewFromGrid(params: {
   let absentCells = 0;
   let bracketedCells = 0;
   let discrepancyRows = 0;
+  let missingSectionRows = 0;
+  let exceedingLimitCells = 0;
+  const missingHallTicketIssues: NonNullable<AcademicMetadata['missingHallTicketIssues']> = [];
+  const detectedSections = new Set<string>();
 
   for (let i = 0; i < rows.length; i++) {
     const rawRow = rows[i];
     const htRaw = (rawRow[idColIdx] || '').replace(/\s+/g, '').toUpperCase();
-    if (!htRaw || htRaw.length < 4 || /^(HALL|ROLL|TOTAL|AVERAGE|MEAN)$/i.test(htRaw)) {
+    if (/^(HALL|HALLTICKETNO|ROLL|ROLLNO|TOTAL|AVERAGE|MEAN|MAXMARKS|MAX\s*MARKS|SUBJECT|S\.?NO)$/i.test(htRaw)) {
       continue;
+    }
+    if (!htRaw || htRaw.length < 4) {
+      // Flag rows that carry subject marks/attendance/totals but are missing a Hall Ticket Number
+      const sampleValues = columns
+        .map((col, cIdx) => {
+          if (col.detectedRole !== 'subject' && col.detectedRole !== 'total') return '';
+          const val = (rawRow[cIdx] ?? '').trim();
+          return val && val !== '-' ? `${col.subjectName || col.sourceHeader}: ${val}` : '';
+        })
+        .filter(Boolean);
+      if (sampleValues.length > 0) {
+        const rowSec =
+          secColIdx >= 0
+            ? normalizeSectionValue(rawRow[secColIdx] || '')
+            : normalizeSectionValue(academicMetadata.section);
+        missingHallTicketIssues.push({
+          rowIndex: i + 1,
+          section: rowSec || undefined,
+          sampleValues: sampleValues.slice(0, 4),
+        });
+      }
+      continue;
+    }
+
+    const rowSectionRaw = secColIdx >= 0 ? rawRow[secColIdx] || '' : '';
+    const rowSection =
+      secColIdx >= 0
+        ? normalizeSectionValue(rowSectionRaw)
+        : normalizeSectionValue(academicMetadata.section);
+    const rowSemester =
+      semColIdx >= 0 && (rawRow[semColIdx] || '').trim()
+        ? (rawRow[semColIdx] || '').trim().toUpperCase()
+        : academicMetadata.semester;
+
+    if (rowSection) {
+      detectedSections.add(rowSection);
+    } else {
+      missingSectionRows++;
     }
 
     const matchedExistingStudent = existingHallTickets.has(htRaw);
@@ -1299,6 +1378,7 @@ export function buildPreviewFromGrid(params: {
     let calcObtained = 0;
     let calcWithBracket = 0;
     let calcMax = 0;
+    const rowLimitIssues: string[] = [];
 
     for (let c = 0; c < columns.length; c++) {
       const col = columns[c];
@@ -1313,6 +1393,14 @@ export function buildPreviewFromGrid(params: {
         if (parsed.status === 'missing') missingCells++;
         if (parsed.hasBracketedValue) {
           bracketedCells++;
+        }
+        if (parsed.verificationFlagged) {
+          exceedingLimitCells++;
+          if (parsed.effectiveAttended !== null && parsed.totalClasses !== null && parsed.effectiveAttended > parsed.totalClasses) {
+            rowLimitIssues.push(`${subjectName}: attended ${parsed.rawValue} exceeds total classes`);
+          } else {
+            rowLimitIssues.push(`${subjectName}: invalid attendance format "${parsed.rawValue}"`);
+          }
         }
         if (parsed.status === 'present' && parsed.classesAttended !== null && parsed.totalClasses !== null) {
           calcObtained += parsed.classesAttended;
@@ -1332,24 +1420,32 @@ export function buildPreviewFromGrid(params: {
           verificationFlagged: parsed.verificationFlagged,
         };
       } else {
-        const maxMarks = col.maxMarks ?? (category === 'descriptive' ? 15 : 5);
-        const parsed = parseMarkCell(rawVal, maxMarks);
+        const defaultMax = col.maxMarks ?? (category === 'descriptive' ? 15 : 5);
+        const parsed = parseMarkCell(rawVal, defaultMax);
+        const effMax = parsed.maxMarks;
         if (parsed.status === 'missing') {
           missingCells++;
         } else if (parsed.status === 'absent') {
           absentCells++;
           // Absent subject counts in maximum applicable marks (e.g., 25505A0515 -> 25.5 / 60)
-          calcMax += maxMarks;
+          calcMax += effMax;
         } else if (parsed.numericValue !== null) {
+          if (parsed.exceedsMax) {
+            exceedingLimitCells++;
+            rowLimitIssues.push(`${subjectName}: marks ${parsed.numericValue}/${effMax} exceed maximum`);
+          } else if (parsed.isNegative) {
+            exceedingLimitCells++;
+            rowLimitIssues.push(`${subjectName}: negative marks (${parsed.numericValue})`);
+          }
           calcObtained += parsed.numericValue;
-          calcMax += maxMarks;
+          calcMax += effMax;
         }
         subjects[subjectCode] = {
           subjectCode,
           subjectName,
           rawValue: parsed.rawValue,
           numericValue: parsed.numericValue,
-          maxMarks,
+          maxMarks: effMax,
           percentage: parsed.percentage,
           status: parsed.status,
         };
@@ -1384,11 +1480,19 @@ export function buildPreviewFromGrid(params: {
       }
     }
 
+    if (rowLimitIssues.length > 0) {
+      discrepancyFlag = true;
+      discrepancyNote = [rowLimitIssues.join('; '), discrepancyNote].filter(Boolean).join(' | ');
+    }
+
     if (discrepancyFlag) discrepancyRows++;
 
     parsedRows.push({
       rowIndex: i + 1,
       hallTicketNo: htRaw,
+      section: rowSection || undefined,
+      semester: rowSemester || undefined,
+      sectionMissing: !rowSection,
       subjects,
       suppliedTotalRaw: suppliedTotalRaw || undefined,
       suppliedTotalObtained,
@@ -1403,9 +1507,44 @@ export function buildPreviewFromGrid(params: {
     });
   }
 
+  if (detectedSections.size === 1 && !academicMetadata.section) {
+    academicMetadata.section = Array.from(detectedSections)[0];
+    academicMetadata.sectionMissing = false;
+  }
+  if (missingHallTicketIssues.length > 0) {
+    academicMetadata.missingHallTicketIssues = missingHallTicketIssues;
+  }
+
   const validationMessages: ParsedDatasetPreview['validationMessages'] = [];
   if (duplicateWarning) {
     validationMessages.push({ level: 'warning', message: duplicateWarning });
+  }
+  if (missingHallTicketIssues.length > 0) {
+    validationMessages.push({
+      level: 'warning',
+      message: `Missing Hall Ticket Number on ${missingHallTicketIssues.length} row(s) with data (e.g. Row ${missingHallTicketIssues[0].rowIndex}: ${missingHallTicketIssues[0].sampleValues.join(', ')}). Flagged for teacher review.`,
+    });
+  }
+  if (exceedingLimitCells > 0) {
+    validationMessages.push({
+      level: 'warning',
+      message: `Detected ${exceedingLimitCells} cell(s) where marks exceed maximum or attendance exceeds total classes. Preserved raw values and flagged for review.`,
+    });
+  }
+  if (detectedSections.size > 0) {
+    validationMessages.push({
+      level: 'info',
+      message: `Detected section(s): ${Array.from(detectedSections)
+        .sort()
+        .map(formatSectionLabel)
+        .join(', ')}.`,
+    });
+  }
+  if (missingSectionRows > 0) {
+    validationMessages.push({
+      level: 'warning',
+      message: `Section information is missing for ${missingSectionRows} row(s). Review or specify the Section before confirming instead of guessing.`,
+    });
   }
   if (parsedRows.length === 0) {
     validationMessages.push({
@@ -1461,6 +1600,9 @@ export function buildPreviewFromGrid(params: {
       absentCells,
       bracketedCells,
       discrepancyRows,
+      missingSectionRows,
+      missingHallTicketRows: missingHallTicketIssues.length,
+      exceedingLimitCells,
       duplicateWarning,
     },
     validationMessages,
@@ -1592,9 +1734,18 @@ export async function parseStudentMasterBuffer(
     academicBatch?: string;
   }> = [];
 
+  const seenHts = new Set<string>();
   for (const row of grid.rows) {
     const ht = (row[htIdx] || '').replace(/\s+/g, '').toUpperCase();
-    if (!ht || ht.length < 4) continue;
+    if (
+      !ht ||
+      ht.length < 4 ||
+      /^(HALL|HALLTICKETNO|ROLL|ROLLNO|TOTAL|AVERAGE|MEAN|MAXMARKS|MAX\s*MARKS|SUBJECT|S\.?NO)$/i.test(ht)
+    ) {
+      continue;
+    }
+    if (seenHts.has(ht)) continue;
+    seenHts.add(ht);
     results.push({
       hallTicketNo: ht,
       fullName: nameIdx >= 0 && row[nameIdx] ? row[nameIdx] : undefined,

@@ -1,13 +1,17 @@
-import { CheckCircle2, Edit3, Plus, Search, Trash2, Upload, X } from 'lucide-react';
-import { type ChangeEvent, type FormEvent, useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Edit3, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-react';
+import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api.ts';
 import type { StudentRecord } from '../types/academic.ts';
 
 interface StudentManagementPageProps {
   onOpenStudent: (hallTicketNo: string) => void;
+  onStudentsChanged?: () => void;
 }
 
-export function StudentManagementPage({ onOpenStudent }: StudentManagementPageProps) {
+export function StudentManagementPage({
+  onOpenStudent,
+  onStudentsChanged,
+}: StudentManagementPageProps) {
   const [students, setStudents] = useState<StudentRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -27,23 +31,24 @@ export function StudentManagementPage({ onOpenStudent }: StudentManagementPagePr
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const loadStudents = () => {
+  const loadStudents = useCallback(() => {
     setLoading(true);
     api
       .listStudents()
       .then((res) => setStudents(res.students))
-      .catch((err) =>
+      .catch((err) => {
+        setStudents([]);
         setMessage({
           type: 'error',
           text: err instanceof Error ? err.message : 'Failed to load students.',
-        })
-      )
+        });
+      })
       .finally(() => setLoading(false));
-  };
+  }, []);
 
   useEffect(() => {
     loadStudents();
-  }, []);
+  }, [loadStudents]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -107,6 +112,7 @@ export function StudentManagementPage({ onOpenStudent }: StudentManagementPagePr
       setEditing(null);
       setAdding(false);
       loadStudents();
+      onStudentsChanged?.();
     } catch (err) {
       setMessage({
         type: 'error',
@@ -128,6 +134,7 @@ export function StudentManagementPage({ onOpenStudent }: StudentManagementPagePr
         text: `Processed ${res.totalProcessed} student master records (${res.updated} updated, ${res.created} created).`,
       });
       loadStudents();
+      onStudentsChanged?.();
     } catch (err) {
       setMessage({
         type: 'error',
@@ -144,6 +151,7 @@ export function StudentManagementPage({ onOpenStudent }: StudentManagementPagePr
       await api.deleteStudent(ht);
       setMessage({ type: 'success', text: `Removed student ${ht} and associated records.` });
       loadStudents();
+      onStudentsChanged?.();
     } catch (err) {
       setMessage({
         type: 'error',
@@ -163,6 +171,16 @@ export function StudentManagementPage({ onOpenStudent }: StudentManagementPagePr
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={loadStudents}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-60 text-[#0C1B3A] text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+
           <label className="inline-flex items-center gap-2 px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-[#0C1B3A] text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap shrink-0">
             <Upload className="w-3.5 h-3.5" />
             Import Student Master (XLSX/CSV)
@@ -356,7 +374,9 @@ export function StudentManagementPage({ onOpenStudent }: StudentManagementPagePr
           <div className="p-8 text-center text-sm text-slate-500">Loading students...</div>
         ) : filtered.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500">
-            No student records found. Import academic datasets or add students manually.
+            {students.length === 0
+              ? 'No student records found in the database. Import a Student Master file, import academic datasets, or add students manually.'
+              : 'No student records match your current search.'}
           </div>
         ) : (
           <div className="overflow-x-auto">

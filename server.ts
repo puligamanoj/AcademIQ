@@ -42,17 +42,22 @@ import {
   type StudentFastAIInsights,
 } from './server/services/geminiService.ts';
 import {
+  buildSectionConsolidatedPdfBuffer,
   getOrBuildReportPdf,
   invalidatePdfCacheForReport,
 } from './server/services/pdfService.ts';
 import {
   buildClassAnalytics,
+  detectSectionConflicts,
   evaluateStudentPerformance,
+  formatSectionLabel,
+  normalizeSectionValue,
 } from './server/services/performanceEngine.ts';
 import type {
   AcademicMetadata,
   AppSettings,
   AttendanceRecord,
+  AvailableSectionInfo,
   ClassAIReportContent,
   ClassAnalyticsSummary,
   ColumnMappingSuggestion,
@@ -60,7 +65,13 @@ import type {
   MarkRecord,
   ParsedDatasetPreview,
   ReportPerformanceTimings,
+  SectionReviewIssue,
+  SectionSemesterSummary,
+  SectionWiseOverviewResponse,
+  SectionWiseReportData,
   StudentPerformanceEvaluation,
+  StudentRecord,
+  StudentValidationIssue,
 } from './src/types/academic.ts';
 
 // Temporary server-side staging cache for uploaded/parsed previews awaiting teacher confirmation
@@ -114,7 +125,7 @@ function timingSafeMatch(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-interface CachedOverviewSnapshot {
+interface FilteredOverviewSnapshot {
   evaluations: StudentPerformanceEvaluation[];
   analytics: ClassAnalyticsSummary;
   settings: AppSettings;
@@ -128,9 +139,18 @@ interface CachedOverviewSnapshot {
   builtAt: number;
 }
 
+interface CachedOverviewSnapshot extends FilteredOverviewSnapshot {
+  students: StudentRecord[];
+  descByHt: Map<string, MarkRecord[]>;
+  assignByHt: Map<string, MarkRecord[]>;
+  attByHt: Map<string, AttendanceRecord[]>;
+  fileNamesById: Map<string, string>;
+  sectionIssues: SectionReviewIssue[];
+}
+
 let cachedUnfilteredOverview: CachedOverviewSnapshot | null = null;
 let inFlightOverviewBuild: Promise<CachedOverviewSnapshot> | null = null;
-const filteredOverviewCache = new Map<string, CachedOverviewSnapshot>();
+const filteredOverviewCache = new Map<string, FilteredOverviewSnapshot>();
 const inFlightDatasetDeletes = new Set<string>();
 
 function invalidatePerformanceCaches(): void {
@@ -160,13 +180,19 @@ async function getUnfilteredOverviewSnapshot(): Promise<{
 
   if (!inFlightOverviewBuild) {
     inFlightOverviewBuild = (async () => {
-      const [students, descRecords, assignRecords, attRecords, settings] = await Promise.all([
-        dataStore.listStudents(),
-        dataStore.listAcademicRecords(undefined, { forEvaluation: true }),
-        dataStore.listAssignmentRecords(undefined, { forEvaluation: true }),
-        dataStore.listAttendanceRecords(undefined, { forEvaluation: true }),
-        dataStore.getSettings(),
-      ]);
+      const [allStudents, descRecords, assignRecords, attRecords, settings, uploadedFiles] =
+        await Promise.all([
+          dataStore.listStudents(),
+          dataStore.listAcademicRecords(undefined, { forEvaluation: true }),
+          dataStore.listAssignmentRecords(undefined, { forEvaluation: true }),
+          dataStore.listAttendanceRecords(undefined, { forEvaluation: true }),
+          dataStore.getSettings(),
+          dataStore.listUploadedFiles(),
+        ]);
+
+      const fileNamesById = new Map<string, string>(
+        uploadedFiles.map((f) => [f.id, f.originalFileName])
+      );
 
       const descByHt = new Map<string, MarkRecord[]>();
       for (const r of descRecords) {
@@ -198,6 +224,34 @@ async function getUnfilteredOverviewSnapshot(): Promise<{
         arr.push(r);
       }
 
+      // Match active datasets strictly against student records that currently exist in MongoDB.
+      // Never recreate or synthesize deleted student records from academic records.
+      const activeHts = new Set<string>([
+        ...descByHt.keys(),
+        ...assignByHt.keys(),
+        ...attByHt.keys(),
+      ]);
+      const studentByHt = new Map<string, StudentRecord>(
+        allStudents.map((s) => [s.hallTicketNo.toUpperCase(), s])
+      );
+      const students: StudentRecord[] = [];
+      for (const ht of Array.from(activeHts).sort()) {
+        const existingStu = studentByHt.get(ht);
+        if (existingStu) {
+          students.push(existingStu);
+        }
+      }
+
+      const sectionIssues = detectSectionConflicts({
+        students,
+        descriptiveRecords: descRecords,
+        assignmentRecords: assignRecords,
+        attendanceRecords: attRecords,
+      });
+      const sectionIssueByHt = new Map<string, SectionReviewIssue>(
+        sectionIssues.map((iss) => [iss.hallTicketNo.toUpperCase(), iss])
+      );
+
       const evaluations = students.map((student) =>
         evaluateStudentPerformance({
           student,
@@ -205,15 +259,64 @@ async function getUnfilteredOverviewSnapshot(): Promise<{
           assignmentRecords: assignByHt.get(student.hallTicketNo) ?? [],
           attendanceRecords: attByHt.get(student.hallTicketNo) ?? [],
           weights: settings.weights,
+          fileNamesById,
+          sectionIssue: sectionIssueByHt.get(student.hallTicketNo.toUpperCase()),
         })
       );
 
+      // Include any active dataset rows missing a Hall Ticket Number so teachers can review them
+      // (and remove them automatically when that dataset is deleted)
+      for (const f of uploadedFiles) {
+        const missingRows = f.academicMetadata?.missingHallTicketIssues ?? [];
+        for (const mRow of missingRows) {
+          const syntheticHt = `MISSING-ROW-${mRow.rowIndex}`;
+          const rowSection = normalizeSectionValue(mRow.section || f.academicMetadata?.section);
+          const syntheticStudent: StudentRecord = {
+            id: `missing-${f.id}-${mRow.rowIndex}`,
+            studentId: syntheticHt,
+            hallTicketNo: syntheticHt,
+            fullName: `Row ${mRow.rowIndex} (${f.originalFileName})`,
+            programme: f.academicMetadata?.programme || 'B.TECH',
+            department: f.academicMetadata?.branch || 'COMPUTER SCIENCE AND ENGINEERING',
+            year: f.academicMetadata?.year || 'III',
+            semester: f.academicMetadata?.semester || 'I',
+            section: rowSection,
+            academicBatch: '',
+            createdAt: f.uploadedAt,
+            updatedAt: f.uploadedAt,
+          };
+          const extraIssue: StudentValidationIssue = {
+            code: 'MISSING_HALL_TICKET',
+            severity: 'flagged',
+            shortReason: 'Missing Hall Ticket Number',
+            explanation: `Row ${mRow.rowIndex} in "${f.originalFileName}" contains data (${mRow.sampleValues.join(', ')}) but is missing a Hall Ticket / Roll Number.`,
+            datasetCategory: f.category,
+            datasetName: f.originalFileName,
+            uploadFileId: f.id,
+            originalValue: mRow.sampleValues.join(', '),
+          };
+          evaluations.push(
+            evaluateStudentPerformance({
+              student: syntheticStudent,
+              descriptiveRecords: [],
+              assignmentRecords: [],
+              attendanceRecords: [],
+              weights: settings.weights,
+              fileNamesById,
+              extraValidationIssues: [extraIssue],
+            })
+          );
+        }
+      }
+
       const analytics = buildClassAnalytics(evaluations, {});
       const filterOptions = {
-        departments: Array.from(new Set(students.map((s) => s.department))).sort(),
-        years: Array.from(new Set(students.map((s) => s.year))).sort(),
-        semesters: Array.from(new Set(students.map((s) => s.semester))).sort(),
-        sections: Array.from(new Set(students.map((s) => s.section))).sort(),
+        departments: Array.from(new Set(students.map((s) => s.department).filter(Boolean))).sort(),
+        years: Array.from(new Set(students.map((s) => s.year).filter(Boolean))).sort(),
+        semesters: Array.from(new Set(students.map((s) => s.semester).filter(Boolean))).sort(),
+        sections: Array.from(
+          new Set(students.map((s) => normalizeSectionValue(s.section)).filter(Boolean))
+        ).sort(),
         subjects: analytics.subjectAverages.map((s) => ({
           subjectCode: s.subjectCode,
           subjectName: s.subjectName,
@@ -221,6 +324,12 @@ async function getUnfilteredOverviewSnapshot(): Promise<{
       };
 
       const snapshot: CachedOverviewSnapshot = {
+        students,
+        descByHt,
+        assignByHt,
+        attByHt,
+        fileNamesById,
+        sectionIssues,
         evaluations,
         analytics,
         settings,
@@ -268,8 +377,11 @@ function filterEvaluationsInMemory(
     evals = evals.filter((e) => e.student.semester.toUpperCase() === sem);
   }
   if (filters?.section) {
-    const sec = filters.section.toUpperCase();
-    evals = evals.filter((e) => e.student.section.toUpperCase() === sec);
+    const sec = normalizeSectionValue(filters.section) || filters.section.toUpperCase();
+    evals = evals.filter((e) => {
+      const studentSec = normalizeSectionValue(e.student.section) || e.student.section.toUpperCase();
+      return studentSec === sec;
+    });
   }
   if (filters?.subjectCode) {
     const sc = filters.subjectCode.toUpperCase();
@@ -292,73 +404,10 @@ async function computeAllEvaluations(filters?: {
       filters?.section ||
       filters?.subjectCode
   );
-  if (cachedUnfilteredOverview || !hasAnyFilter) {
-    const { snapshot } = await getUnfilteredOverviewSnapshot();
-    return hasAnyFilter
-      ? filterEvaluationsInMemory(snapshot.evaluations, filters)
-      : snapshot.evaluations;
-  }
-
-  const students = await dataStore.listStudents({
-    department: filters?.department,
-    year: filters?.year,
-    semester: filters?.semester,
-    section: filters?.section,
-  });
-  const hts = students.map((s) => s.hallTicketNo);
-  const settings = await dataStore.getSettings();
-  if (hts.length === 0) return [];
-
-  const [descRecords, assignRecords, attRecords] = await Promise.all([
-    dataStore.listAcademicRecords(undefined, { hallTicketNos: hts, forEvaluation: true }),
-    dataStore.listAssignmentRecords(undefined, { hallTicketNos: hts, forEvaluation: true }),
-    dataStore.listAttendanceRecords(undefined, { hallTicketNos: hts, forEvaluation: true }),
-  ]);
-
-  const descByHt = new Map<string, MarkRecord[]>();
-  for (const r of descRecords) {
-    let arr = descByHt.get(r.hallTicketNo);
-    if (!arr) {
-      arr = [];
-      descByHt.set(r.hallTicketNo, arr);
-    }
-    arr.push(r);
-  }
-  const assignByHt = new Map<string, MarkRecord[]>();
-  for (const r of assignRecords) {
-    let arr = assignByHt.get(r.hallTicketNo);
-    if (!arr) {
-      arr = [];
-      assignByHt.set(r.hallTicketNo, arr);
-    }
-    arr.push(r);
-  }
-  const attByHt = new Map<string, AttendanceRecord[]>();
-  for (const r of attRecords) {
-    let arr = attByHt.get(r.hallTicketNo);
-    if (!arr) {
-      arr = [];
-      attByHt.set(r.hallTicketNo, arr);
-    }
-    arr.push(r);
-  }
-
-  let evals = students.map((student) =>
-    evaluateStudentPerformance({
-      student,
-      descriptiveRecords: descByHt.get(student.hallTicketNo) ?? [],
-      assignmentRecords: assignByHt.get(student.hallTicketNo) ?? [],
-      attendanceRecords: attByHt.get(student.hallTicketNo) ?? [],
-      weights: settings.weights,
-    })
-  );
-
-  if (filters?.subjectCode) {
-    const sc = filters.subjectCode.toUpperCase();
-    evals = evals.filter((e) => e.subjects.some((s) => s.subjectCode.toUpperCase() === sc));
-  }
-
-  return evals;
+  const { snapshot } = await getUnfilteredOverviewSnapshot();
+  return hasAnyFilter
+    ? filterEvaluationsInMemory(snapshot.evaluations, filters)
+    : snapshot.evaluations;
 }
 
 async function commitPreviewToStore(
@@ -371,33 +420,51 @@ async function commitPreviewToStore(
   studentsMatched: number;
   recordsInserted: number;
   recordsSkipped: number;
+  sectionConflictsCount: number;
+  missingSectionCount: number;
 }> {
   const existingStudents = await dataStore.listStudents();
-  const existingSet = new Set(existingStudents.map((s) => s.hallTicketNo));
+  const existingMap = new Map(existingStudents.map((s) => [s.hallTicketNo, s]));
 
   let studentsCreated = 0;
   let studentsMatched = 0;
+  let sectionConflictsCount = 0;
+  let missingSectionCount = 0;
   const meta = preview.academicMetadata;
+  const fallbackSection = normalizeSectionValue(meta.section);
 
   for (const row of preview.rows) {
     const ht = row.hallTicketNo.toUpperCase();
-    if (existingSet.has(ht)) {
+    const rowSection =
+      row.section !== undefined ? normalizeSectionValue(row.section) : fallbackSection;
+    const rowSemester = row.semester || meta.semester || 'I';
+    if (!rowSection) missingSectionCount++;
+
+    const existing = existingMap.get(ht);
+    if (existing) {
       studentsMatched++;
+      const existingSec = normalizeSectionValue(existing.section);
+      if (existingSec && rowSection && existingSec !== rowSection) {
+        sectionConflictsCount++;
+      }
     } else {
-      await dataStore.upsertStudent({
+      const { student: createdStudent } = await dataStore.upsertStudent({
         hallTicketNo: ht,
         programme: meta.programme || 'B.TECH',
         department: meta.branch || 'COMPUTER SCIENCE AND ENGINEERING',
         year: meta.year || 'III',
-        semester: meta.semester || 'I',
-        section: meta.section || 'III',
+        semester: rowSemester,
+        section: rowSection,
+        source: 'dataset',
       });
-      existingSet.add(ht);
+      existingMap.set(ht, createdStudent);
       studentsCreated++;
     }
   }
 
   const importedAt = new Date().toISOString();
+  const flaggedRows =
+    preview.summary.discrepancyRows + sectionConflictsCount + missingSectionCount;
   const uploadedFile = await dataStore.createUploadedFile({
     originalFileName: preview.fileName,
     category: preview.category,
@@ -407,11 +474,8 @@ async function commitPreviewToStore(
     recordCount: preview.rows.length,
     matchedStudentCount: studentsMatched,
     unmatchedStudentCount: studentsCreated,
-    flaggedCount: preview.summary.discrepancyRows,
-    validationStatus:
-      preview.summary.discrepancyRows > 0
-        ? 'flagged'
-        : 'verified',
+    flaggedCount: flaggedRows,
+    validationStatus: flaggedRows > 0 ? 'flagged' : 'verified',
     uploadedBy,
     uploadedAt: importedAt,
     fileHash: preview.fileHash,
@@ -423,6 +487,9 @@ async function commitPreviewToStore(
   if (preview.category === 'descriptive' || preview.category === 'assignments') {
     const markDocs: Omit<MarkRecord, 'id'>[] = [];
     for (const row of preview.rows) {
+      const rowSection =
+        row.section !== undefined ? normalizeSectionValue(row.section) : fallbackSection;
+      const rowSemester = row.semester || meta.semester || 'I';
       for (const subj of Object.values(row.subjects)) {
         markDocs.push({
           hallTicketNo: row.hallTicketNo.toUpperCase(),
@@ -440,8 +507,8 @@ async function commitPreviewToStore(
           programme: meta.programme,
           department: meta.branch,
           year: meta.year,
-          semester: meta.semester,
-          section: meta.section,
+          semester: rowSemester,
+          section: rowSection,
           uploadFileId: uploadedFile.id,
           importedAt,
         });
@@ -457,6 +524,9 @@ async function commitPreviewToStore(
     const attDocs: Omit<AttendanceRecord, 'id'>[] = [];
     const period = meta.attendancePeriod || meta.assessmentName;
     for (const row of preview.rows) {
+      const rowSection =
+        row.section !== undefined ? normalizeSectionValue(row.section) : fallbackSection;
+      const rowSemester = row.semester || meta.semester || 'I';
       for (const subj of Object.values(row.subjects)) {
         attDocs.push({
           hallTicketNo: row.hallTicketNo.toUpperCase(),
@@ -482,8 +552,8 @@ async function commitPreviewToStore(
           programme: meta.programme,
           department: meta.branch,
           year: meta.year,
-          semester: meta.semester,
-          section: meta.section,
+          semester: rowSemester,
+          section: rowSection,
           uploadFileId: uploadedFile.id,
           importedAt,
         });
@@ -503,6 +573,8 @@ async function commitPreviewToStore(
     studentsMatched,
     recordsInserted,
     recordsSkipped,
+    sectionConflictsCount,
+    missingSectionCount,
   };
 }
 
@@ -572,16 +644,21 @@ async function startServer() {
 
   app.get('/api/auth/bootstrap-status', async (_req, res) => {
     try {
-      const [teacherCount, students, uploadedFiles, settings] = await Promise.all([
+      const [teacherCount, uploadedFiles, settings] = await Promise.all([
         dataStore.countTeachers(),
-        dataStore.listStudents(),
         dataStore.listUploadedFiles(),
         dataStore.getSettings(),
       ]);
+      let activeStudentCount = 0;
+      if (uploadedFiles.length > 0) {
+        const { snapshot } = await getUnfilteredOverviewSnapshot();
+        activeStudentCount = snapshot.analytics.totalStudents;
+      }
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         hasTeacher: teacherCount > 0,
         requiresInviteCodeForNewTeacher: teacherCount > 0 && Boolean(process.env.TEACHER_INVITE_CODE?.trim()),
-        studentCount: students.length,
+        studentCount: activeStudentCount,
         uploadedFileCount: uploadedFiles.length,
         initialBundleAvailable: getInitialBundleAvailability(),
         collegeName: settings.collegeName,
@@ -709,6 +786,7 @@ async function startServer() {
           email: studentRecord.email || email,
           fullName: studentRecord.fullName || fullNameInput || undefined,
         });
+        invalidatePerformanceCaches();
       }
 
       const passwordHash = await bcrypt.hash(password, 10);
@@ -1186,13 +1264,16 @@ async function startServer() {
           return;
         }
         invalidatePerformanceCaches();
+        const { snapshot: updatedSnapshot } = await getUnfilteredOverviewSnapshot();
         console.info(
-          `[DatasetDelete] teacher=${req.user?.email} id=${id} file="${result.file.originalFileName}" category=${result.file.category} deletedRecords=${result.deletedRecordsCount}`
+          `[DatasetDelete] teacher=${req.user?.email} id=${id} file="${result.file.originalFileName}" category=${result.file.category} deletedRecords=${result.deletedRecordsCount} remainingStudents=${updatedSnapshot.analytics.totalStudents}`
         );
+        res.setHeader('Cache-Control', 'no-store');
         res.json({
           success: true,
           deletedFile: result.file,
           deletedRecordsCount: result.deletedRecordsCount,
+          remainingTotalStudents: updatedSnapshot.analytics.totalStudents,
         });
       } catch (err) {
         res.status(500).json({
@@ -1211,6 +1292,8 @@ async function startServer() {
   app.get('/api/students', requireAuth, requireRole('teacher'), async (_req, res) => {
     try {
       const students = await dataStore.listStudents();
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
       res.json({ students });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch students.' });
@@ -1224,6 +1307,13 @@ async function startServer() {
         res.status(400).json({ error: 'Valid Hall Ticket Number is required.' });
         return;
       }
+      const existing = await dataStore.findStudentByHallTicket(hallTicketNo);
+      if (existing) {
+        res.status(409).json({
+          error: `A student with Hall Ticket Number ${hallTicketNo} already exists. Use Edit to update their record.`,
+        });
+        return;
+      }
       const { student, created } = await dataStore.upsertStudent({
         hallTicketNo,
         fullName: safeString(req.body?.fullName, 120) || undefined,
@@ -1234,6 +1324,7 @@ async function startServer() {
         semester: safeString(req.body?.semester, 10) || 'I',
         section: safeString(req.body?.section, 10) || 'III',
         academicBatch: safeString(req.body?.academicBatch, 20) || undefined,
+        source: 'manual',
       });
       invalidatePerformanceCaches();
       res.status(created ? 201 : 200).json({ student, created });
@@ -1302,7 +1393,7 @@ async function startServer() {
         let created = 0;
         let updated = 0;
         for (const item of entries) {
-          const r = await dataStore.upsertStudent(item);
+          const r = await dataStore.upsertStudent({ ...item, source: 'master' });
           if (r.created) created++;
           else updated++;
         }
@@ -1366,6 +1457,7 @@ async function startServer() {
         : evaluations;
 
       const elapsedMs = Date.now() - startedAt;
+      res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Perf-Cache', cacheHit ? 'HIT' : 'MISS');
       res.setHeader('X-Response-Ms', String(elapsedMs));
       res.json({
@@ -1397,6 +1489,7 @@ async function startServer() {
 
       const { snapshot: baseSnapshot, cacheHit } = await getUnfilteredOverviewSnapshot();
       let analytics = baseSnapshot.analytics;
+      let evaluations = baseSnapshot.evaluations;
 
       if (hasFilters) {
         const filterKey = JSON.stringify(filters);
@@ -1413,13 +1506,16 @@ async function startServer() {
           filteredOverviewCache.set(filterKey, filteredSnap);
         }
         analytics = filteredSnap.analytics;
+        evaluations = filteredSnap.evaluations;
       }
 
       const elapsedMs = Date.now() - startedAt;
+      res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Perf-Cache', cacheHit ? 'HIT' : 'MISS');
       res.setHeader('X-Response-Ms', String(elapsedMs));
       res.json({
         analytics,
+        evaluations: buildCompactEvaluations(evaluations),
         settings: baseSnapshot.settings,
         filterOptions: baseSnapshot.filterOptions,
         meta: { cacheHit, responseTimeMs: elapsedMs },
@@ -2392,6 +2488,462 @@ async function startServer() {
       res.status(500).json({ error: 'Failed to generate PDF report.' });
     }
   });
+
+  // =========================================================================
+  // SECTION-WISE REPORT ROUTES (STRICT SECTION ISOLATION & CONSOLIDATED PDF)
+  // =========================================================================
+
+  async function buildSectionWiseData(params: {
+    requestedSection?: string;
+    semester?: string;
+  }): Promise<SectionWiseOverviewResponse> {
+    const { snapshot } = await getUnfilteredOverviewSnapshot();
+    const {
+      students,
+      descByHt,
+      assignByHt,
+      attByHt,
+      fileNamesById,
+      sectionIssues,
+      evaluations: allEvaluations,
+      settings,
+    } = snapshot;
+
+    const sectionIssueByHt = new Map<string, SectionReviewIssue>(
+      sectionIssues.map((iss) => [iss.hallTicketNo.toUpperCase(), iss])
+    );
+
+    // Collect only actual sections present in the active datasets (never invent missing sections)
+    const sectionStats = new Map<
+      string,
+      {
+        students: StudentRecord[];
+        semesters: Set<string>;
+        departments: Set<string>;
+        years: Set<string>;
+      }
+    >();
+
+    const ensureSectionBucket = (secKey: string) => {
+      let bucket = sectionStats.get(secKey);
+      if (!bucket) {
+        bucket = {
+          students: [],
+          semesters: new Set<string>(),
+          departments: new Set<string>(),
+          years: new Set<string>(),
+        };
+        sectionStats.set(secKey, bucket);
+      }
+      return bucket;
+    };
+
+    for (const s of students) {
+      const secKey = normalizeSectionValue(s.section);
+      if (!secKey) continue;
+      const bucket = ensureSectionBucket(secKey);
+      bucket.students.push(s);
+      if (s.department) bucket.departments.add(s.department);
+      if (s.year) bucket.years.add(s.year);
+
+      const sDesc = (descByHt.get(s.hallTicketNo) ?? []).filter(
+        (r) => normalizeSectionValue(r.section) === secKey
+      );
+      const sAssign = (assignByHt.get(s.hallTicketNo) ?? []).filter(
+        (r) => normalizeSectionValue(r.section) === secKey
+      );
+      const sAtt = (attByHt.get(s.hallTicketNo) ?? []).filter(
+        (r) => normalizeSectionValue(r.section) === secKey
+      );
+      for (const r of [...sDesc, ...sAssign, ...sAtt]) {
+        if (r.semester) bucket.semesters.add(r.semester.toUpperCase());
+      }
+    }
+
+    const availableSections: AvailableSectionInfo[] = Array.from(sectionStats.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([secKey, bucket]) => {
+        let validCount = 0;
+        let incompleteCount = 0;
+        let flaggedCount = 0;
+        for (const stu of bucket.students) {
+          const ev = allEvaluations.find((e) => e.student.hallTicketNo === stu.hallTicketNo);
+          if (ev?.validationStatus === 'Flagged') flaggedCount++;
+          else if (ev?.validationStatus === 'Incomplete') incompleteCount++;
+          else validCount++;
+        }
+        return {
+          sectionKey: secKey,
+          label: formatSectionLabel(secKey),
+          studentCount: bucket.students.length,
+          semesters:
+            bucket.semesters.size > 0
+              ? Array.from(bucket.semesters).sort()
+              : Array.from(new Set(bucket.students.map((st) => st.semester).filter(Boolean))).sort(),
+          departments: Array.from(bucket.departments).sort(),
+          years: Array.from(bucket.years).sort(),
+          validCount,
+          incompleteCount,
+          flaggedCount,
+        };
+      });
+
+    const normalizedRequested = params.requestedSection
+      ? normalizeSectionValue(params.requestedSection)
+      : '';
+    const activeSectionKey =
+      normalizedRequested && sectionStats.has(normalizedRequested)
+        ? normalizedRequested
+        : availableSections[0]?.sectionKey || '';
+
+    if (!activeSectionKey || !sectionStats.has(activeSectionKey)) {
+      return {
+        availableSections,
+        sectionIssues,
+        selectedSection: null,
+        settings,
+      };
+    }
+
+    const bucket = sectionStats.get(activeSectionKey)!;
+    const semesterFilter = params.semester?.trim().toUpperCase() || '';
+
+    // Strictly isolate records to ONLY this section (and optional semester)
+    const sectionEvaluations: StudentPerformanceEvaluation[] = bucket.students.map((student) => {
+      const secDesc = (descByHt.get(student.hallTicketNo) ?? []).filter(
+        (r) =>
+          normalizeSectionValue(r.section) === activeSectionKey &&
+          (!semesterFilter || (r.semester || student.semester || '').toUpperCase() === semesterFilter)
+      );
+      const secAssign = (assignByHt.get(student.hallTicketNo) ?? []).filter(
+        (r) =>
+          normalizeSectionValue(r.section) === activeSectionKey &&
+          (!semesterFilter || (r.semester || student.semester || '').toUpperCase() === semesterFilter)
+      );
+      const secAtt = (attByHt.get(student.hallTicketNo) ?? []).filter(
+        (r) =>
+          normalizeSectionValue(r.section) === activeSectionKey &&
+          (!semesterFilter || (r.semester || student.semester || '').toUpperCase() === semesterFilter)
+      );
+
+      return evaluateStudentPerformance({
+        student,
+        descriptiveRecords: secDesc,
+        assignmentRecords: secAssign,
+        attendanceRecords: secAtt,
+        weights: settings.weights,
+        fileNamesById,
+        sectionIssue: sectionIssueByHt.get(student.hallTicketNo.toUpperCase()),
+      });
+    });
+
+    // Include any missing-HT rows belonging to this section (from active uploaded files)
+    for (const ev of allEvaluations) {
+      if (
+        /^MISSING-ROW-/i.test(ev.student.hallTicketNo) &&
+        normalizeSectionValue(ev.student.section) === activeSectionKey
+      ) {
+        sectionEvaluations.push(ev);
+      }
+    }
+
+    const analytics = buildClassAnalytics(sectionEvaluations, {
+      section: activeSectionKey,
+      semester: semesterFilter || undefined,
+    });
+
+    // Separate semester-wise & subject-wise analytics
+    const semList = semesterFilter
+      ? [semesterFilter]
+      : bucket.semesters.size > 0
+      ? Array.from(bucket.semesters).sort()
+      : Array.from(new Set(bucket.students.map((st) => st.semester).filter(Boolean))).sort();
+
+    const semesterSummaries: SectionSemesterSummary[] = semList.map((sem) => {
+      const semEvals = bucket.students.map((student) => {
+        const d = (descByHt.get(student.hallTicketNo) ?? []).filter(
+          (r) =>
+            normalizeSectionValue(r.section) === activeSectionKey &&
+            (r.semester || student.semester || 'I').toUpperCase() === sem
+        );
+        const a = (assignByHt.get(student.hallTicketNo) ?? []).filter(
+          (r) =>
+            normalizeSectionValue(r.section) === activeSectionKey &&
+            (r.semester || student.semester || 'I').toUpperCase() === sem
+        );
+        const t = (attByHt.get(student.hallTicketNo) ?? []).filter(
+          (r) =>
+            normalizeSectionValue(r.section) === activeSectionKey &&
+            (r.semester || student.semester || 'I').toUpperCase() === sem
+        );
+        return evaluateStudentPerformance({
+          student,
+          descriptiveRecords: d,
+          assignmentRecords: a,
+          attendanceRecords: t,
+          weights: settings.weights,
+          fileNamesById,
+          sectionIssue: sectionIssueByHt.get(student.hallTicketNo.toUpperCase()),
+        });
+      });
+      return {
+        semester: sem,
+        analytics: buildClassAnalytics(semEvals, { section: activeSectionKey, semester: sem }),
+      };
+    });
+
+    const scopeKey = `SECTION|${activeSectionKey}|${semesterFilter || 'ALL'}`;
+    const currentFingerprint = computeClassAnalyticsFingerprint(analytics, settings.weights);
+    const existingSectionReport = await dataStore.findCachedClassReport(
+      scopeKey,
+      currentFingerprint
+    );
+    const prevAi =
+      existingSectionReport && existingSectionReport.reportType === 'class'
+        ? (existingSectionReport.aiContent as ClassAIReportContent)
+        : null;
+    const baseRecs = buildVerifiedClassReportBase(analytics, prevAi);
+    const sectionSpecificIssues = sectionIssues.filter(
+      (iss) =>
+        normalizeSectionValue(iss.studentSection) === activeSectionKey ||
+        iss.descriptiveSections.includes(activeSectionKey) ||
+        iss.assignmentSections.includes(activeSectionKey) ||
+        iss.attendanceSections.includes(activeSectionKey) ||
+        iss.issueType === 'missing'
+    );
+    if (sectionSpecificIssues.length > 0) {
+      baseRecs.dataVerificationNotes = [
+        ...baseRecs.dataVerificationNotes,
+        `${sectionSpecificIssues.length} student record(s) have missing or conflicting section metadata flagged for teacher review; cross-section records were excluded.`,
+      ];
+    }
+
+    const selectedSection: SectionWiseReportData = {
+      sectionKey: activeSectionKey,
+      label: formatSectionLabel(activeSectionKey),
+      analytics,
+      evaluations: sectionEvaluations,
+      semesterSummaries,
+      recommendations: baseRecs,
+      cachedReportId: existingSectionReport?.id,
+    };
+
+    return {
+      availableSections,
+      sectionIssues,
+      selectedSection,
+      settings,
+    };
+  }
+
+  app.get(
+    '/api/reports/sections/overview',
+    requireAuth,
+    requireRole('teacher'),
+    async (req, res) => {
+      try {
+        const section = safeString(req.query.section, 30) || undefined;
+        const semester = safeString(req.query.semester, 20) || undefined;
+        const data = await buildSectionWiseData({ requestedSection: section, semester });
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(data);
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to load section-wise reports.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/reports/sections/consolidated',
+    requireAuth,
+    requireRole('teacher'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const startedAt = Date.now();
+        const requestedSection = safeString(req.body?.section, 30);
+        const semester = safeString(req.body?.semester, 20) || undefined;
+        const forceRegenerate = Boolean(req.body?.forceRegenerate);
+
+        if (!requestedSection) {
+          res.status(400).json({ error: 'Section selection is required.' });
+          return;
+        }
+
+        const data = await buildSectionWiseData({ requestedSection, semester });
+        if (!data.selectedSection || data.selectedSection.evaluations.length === 0) {
+          res.status(404).json({ error: 'No student records found for the selected section.' });
+          return;
+        }
+
+        const sec = data.selectedSection;
+        const scopeKey = `SECTION|${sec.sectionKey}|${semester?.toUpperCase() || 'ALL'}`;
+        const scopeLabel = `${sec.label} Consolidated Report${semester ? ` · Sem ${semester.toUpperCase()}` : ''} (${sec.evaluations.length} Students)`;
+        const dataFingerprint = computeClassAnalyticsFingerprint(sec.analytics, data.settings.weights);
+
+        if (!forceRegenerate) {
+          const cached = await dataStore.findCachedClassReport(scopeKey, dataFingerprint);
+          if (cached && cached.aiStatus !== 'unavailable') {
+            res.status(200).json({
+              report: cached,
+              selectedSection: {
+                ...sec,
+                recommendations: cached.aiContent as ClassAIReportContent,
+                cachedReportId: cached.id,
+              },
+              cached: true,
+              generationTimeMs: Date.now() - startedAt,
+            });
+            return;
+          }
+        }
+
+        const baseContent = buildVerifiedClassReportBase(sec.analytics, sec.recommendations);
+        const flightKey = `${scopeKey}:${dataFingerprint}`;
+        let aiPromise = inFlightClassAI.get(flightKey);
+        if (!aiPromise) {
+          aiPromise = generateClassFastAIInsights(sec.analytics).finally(() => {
+            inFlightClassAI.delete(flightKey);
+          });
+          inFlightClassAI.set(flightKey, aiPromise);
+        }
+
+        type RaceOut =
+          | { kind: 'ok'; res: GeminiGenerationResult<ClassFastAIInsights> }
+          | { kind: 'err'; err: unknown }
+          | { kind: 'timeout' };
+
+        const outcome: RaceOut = await Promise.race([
+          aiPromise
+            .then((r): RaceOut => ({ kind: 'ok', res: r }))
+            .catch((err): RaceOut => ({ kind: 'err', err })),
+          new Promise<RaceOut>((resolve) =>
+            setTimeout(() => resolve({ kind: 'timeout' }), CLASS_AI_FAST_DEADLINE_MS)
+          ),
+        ]);
+
+        const finalAiContent =
+          outcome.kind === 'ok'
+            ? mergeClassFastAIContent(baseContent, outcome.res.content)
+            : baseContent;
+
+        const saved = await dataStore.createReport({
+          reportType: 'class',
+          scopeKey,
+          scopeLabel,
+          generatedBy: req.user!.email,
+          generatedAt: new Date().toISOString(),
+          weights: data.settings.weights,
+          isIncomplete: sec.analytics.incompleteCount > 0,
+          modelUsed:
+            outcome.kind === 'ok'
+              ? outcome.res.modelUsed
+              : outcome.kind === 'timeout'
+              ? 'pending-gemini'
+              : 'verified-backend',
+          dataFingerprint,
+          generationTimeMs: Date.now() - startedAt,
+          aiStatus:
+            outcome.kind === 'ok'
+              ? 'complete'
+              : outcome.kind === 'timeout'
+              ? 'pending'
+              : 'unavailable',
+          metricsSnapshot: sec.analytics,
+          aiContent: finalAiContent,
+        });
+
+        if (outcome.kind === 'timeout') {
+          aiPromise
+            .then(async (resAi) => {
+              const merged = mergeClassFastAIContent(baseContent, resAi.content);
+              await dataStore.updateReport(saved.id, {
+                aiContent: merged,
+                modelUsed: resAi.modelUsed,
+                aiStatus: 'complete',
+              });
+            })
+            .catch(async () => {
+              await dataStore.updateReport(saved.id, { aiStatus: 'unavailable' });
+            });
+        }
+
+        res.status(201).json({
+          report: saved,
+          selectedSection: {
+            ...sec,
+            recommendations: finalAiContent,
+            cachedReportId: saved.id,
+          },
+          cached: false,
+          generationTimeMs: Date.now() - startedAt,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error ? err.message : 'Failed to generate consolidated section report.',
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/reports/sections/pdf',
+    requireAuth,
+    requireRole('teacher'),
+    async (req, res) => {
+      try {
+        const requestedSection = safeString(req.query.section, 30);
+        const semester = safeString(req.query.semester, 20) || undefined;
+        if (!requestedSection) {
+          res.status(400).json({ error: 'Section query parameter is required.' });
+          return;
+        }
+
+        const data = await buildSectionWiseData({ requestedSection, semester });
+        if (!data.selectedSection || data.selectedSection.evaluations.length === 0) {
+          res.status(404).json({ error: 'No students found in the requested section.' });
+          return;
+        }
+
+        const sec = data.selectedSection;
+        const sectionSpecificIssues = data.sectionIssues.filter(
+          (iss) =>
+            normalizeSectionValue(iss.studentSection) === sec.sectionKey ||
+            iss.descriptiveSections.includes(sec.sectionKey) ||
+            iss.assignmentSections.includes(sec.sectionKey) ||
+            iss.attendanceSections.includes(sec.sectionKey) ||
+            iss.issueType === 'missing'
+        );
+
+        const buffer = buildSectionConsolidatedPdfBuffer({
+          sectionLabel: sec.label,
+          analytics: sec.analytics,
+          evaluations: sec.evaluations,
+          semesterSummaries: sec.semesterSummaries,
+          recommendations: sec.recommendations,
+          sectionIssues: sectionSpecificIssues,
+          weights: data.settings.weights,
+          generatedAt: new Date().toISOString(),
+          settings: data.settings,
+        });
+
+        const safeSlug = `${sec.label.replace(/[^A-Z0-9_-]+/gi, '_')}_Consolidated_Report_${new Date()
+          .toISOString()
+          .slice(0, 10)}`;
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}.pdf"`);
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+        res.send(buffer);
+      } catch (err) {
+        console.error('[SectionPDF] Failed:', err instanceof Error ? err.message : err);
+        res.status(500).json({ error: 'Failed to generate consolidated section PDF.' });
+      }
+    }
+  );
 
   // =========================================================================
   // VITE MIDDLEWARE (DEV) OR STATIC BUNDLE (PROD)

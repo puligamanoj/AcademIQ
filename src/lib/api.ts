@@ -9,6 +9,8 @@ import type {
   ParsedDatasetPreview,
   PerformanceReportRecord,
   ReportPerformanceTimings,
+  SectionWiseOverviewResponse,
+  SectionWiseReportData,
   StudentPerformanceEvaluation,
   StudentRecord,
   UploadedFileRecord,
@@ -228,6 +230,8 @@ export const api = {
       studentsMatched: number;
       recordsInserted: number;
       recordsSkipped: number;
+      sectionConflictsCount?: number;
+      missingSectionCount?: number;
     }>('/api/imports/confirm', {
       method: 'POST',
       body: JSON.stringify({ previewId, allowOverwrite }),
@@ -243,6 +247,7 @@ export const api = {
       success: boolean;
       deletedFile: UploadedFileRecord;
       deletedRecordsCount: number;
+      remainingTotalStudents?: number;
     }>(`/api/imports/history/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
@@ -250,7 +255,7 @@ export const api = {
     return res;
   },
 
-  listStudents: () => cachedGet<{ students: StudentRecord[] }>('/api/students'),
+  listStudents: () => apiRequest<{ students: StudentRecord[] }>('/api/students', { cache: 'no-store' }),
 
   createOrUpdateStudent: async (payload: Partial<StudentRecord> & { hallTicketNo: string }) => {
     const res = await apiRequest<{ student: StudentRecord; created: boolean }>('/api/students', {
@@ -351,6 +356,7 @@ export const api = {
     const url = `/api/performance/class-analytics${qs}`;
     type ClassAnalyticsRes = {
       analytics: ClassAnalyticsSummary;
+      evaluations?: StudentPerformanceEvaluation[];
       settings: AppSettings;
       filterOptions: {
         departments: string[];
@@ -503,6 +509,66 @@ export const api = {
       serverTotalMs: Number(res.headers.get('X-Total-Response-Ms') || 0),
       clientResponseMs,
     };
+  },
+
+  getSectionWiseOverview: (section?: string, semester?: string, bypassCache = false) => {
+    const params = new URLSearchParams();
+    if (section) params.set('section', section);
+    if (semester) params.set('semester', semester);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const url = `/api/reports/sections/overview${qs}`;
+    return bypassCache
+      ? apiRequest<SectionWiseOverviewResponse>(url)
+      : cachedGet<SectionWiseOverviewResponse>(url);
+  },
+
+  generateSectionConsolidatedReport: async (payload: {
+    section: string;
+    semester?: string;
+    forceRegenerate?: boolean;
+  }) => {
+    const res = await apiRequest<{
+      report: PerformanceReportRecord;
+      selectedSection: SectionWiseReportData;
+      cached: boolean;
+      generationTimeMs: number;
+    }>('/api/reports/sections/consolidated', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    clearApiReadCache();
+    return res;
+  },
+
+  downloadSectionConsolidatedPdf: async (section: string, semester?: string) => {
+    const params = new URLSearchParams({ section });
+    if (semester) params.set('semester', semester);
+    const headers = new Headers();
+    if (inMemoryToken) {
+      headers.set('Authorization', `Bearer ${inMemoryToken}`);
+    }
+    const res = await fetch(buildApiUrl(`/api/reports/sections/pdf?${params.toString()}`), {
+      method: 'GET',
+      headers,
+    });
+    if (!res.ok) {
+      let errMsg = `Section PDF download failed with status ${res.status}`;
+      try {
+        const text = await res.text();
+        if (text) {
+          const parsed = JSON.parse(text) as { error?: string };
+          if (parsed.error) errMsg = parsed.error;
+        }
+      } catch {
+        // Keep HTTP error
+      }
+      throw new Error(errMsg);
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="([^"]+)"/i);
+    const fileName = match?.[1] || `Section_${section}_Consolidated_Report.pdf`;
+    return { blob, fileName };
   },
 };
 

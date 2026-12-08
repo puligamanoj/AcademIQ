@@ -24,6 +24,7 @@ const StudentSchema = new Schema(
     semester: { type: String, default: 'I', trim: true },
     section: { type: String, default: 'III', trim: true },
     academicBatch: { type: String, default: '2024-2028', trim: true },
+    source: { type: String, enum: ['dataset', 'master', 'manual'], default: 'dataset' },
   },
   { timestamps: true }
 );

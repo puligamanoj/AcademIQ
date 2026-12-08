@@ -104,18 +104,11 @@ class AcademicDataStore {
 
     const mongoUri = process.env.MONGODB_URI?.trim();
     if (mongoUri) {
-      try {
-        await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 6000 });
-        this.mode = 'mongodb';
-        this.initialized = true;
-        console.log('[DB] Connected to MongoDB Atlas');
-        return;
-      } catch (err) {
-        console.warn(
-          '[DB] MongoDB Atlas connection failed; falling back to local persistent store:',
-          err instanceof Error ? err.message : String(err)
-        );
-      }
+      await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 8000 });
+      this.mode = 'mongodb';
+      this.initialized = true;
+      console.log('[DB] Connected to MongoDB Atlas');
+      return;
     }
 
     this.mode = 'local';
@@ -275,7 +268,7 @@ class AcademicDataStore {
     let students: StudentRecord[];
     if (this.mode === 'mongodb') {
       const docs = await StudentModel.find()
-        .select('studentId hallTicketNo fullName email programme department year semester section academicBatch createdAt updatedAt')
+        .select('studentId hallTicketNo fullName email programme department year semester section academicBatch source createdAt updatedAt')
         .sort({ hallTicketNo: 1 })
         .lean();
       students = docs.map((d) => ({
@@ -290,6 +283,7 @@ class AcademicDataStore {
         semester: d.semester,
         section: d.section,
         academicBatch: d.academicBatch,
+        source: (d.source as StudentRecord['source']) ?? undefined,
         createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : new Date().toISOString(),
         updatedAt: d.updatedAt ? new Date(d.updatedAt).toISOString() : new Date().toISOString(),
       }));
@@ -350,8 +344,9 @@ class AcademicDataStore {
         if (input.department) existing.department = input.department;
         if (input.year) existing.year = input.year;
         if (input.semester) existing.semester = input.semester;
-        if (input.section) existing.section = input.section;
+        if (input.section !== undefined) existing.section = input.section;
         if (input.academicBatch) existing.academicBatch = input.academicBatch;
+        if (input.source && input.source !== 'dataset') existing.source = input.source;
         await existing.save();
         return {
           created: false,
@@ -367,6 +362,7 @@ class AcademicDataStore {
             semester: existing.semester,
             section: existing.section,
             academicBatch: existing.academicBatch,
+            source: (existing.source as StudentRecord['source']) ?? undefined,
             createdAt: existing.createdAt ? new Date(existing.createdAt).toISOString() : now,
             updatedAt: now,
           },
@@ -383,8 +379,9 @@ class AcademicDataStore {
         department: input.department || 'COMPUTER SCIENCE AND ENGINEERING',
         year: input.year || 'III',
         semester: input.semester || 'I',
-        section: input.section || 'III',
+        section: input.section !== undefined ? input.section : '',
         academicBatch: input.academicBatch || batchYear,
+        source: input.source || 'dataset',
       });
       return {
         created: true,
@@ -400,6 +397,7 @@ class AcademicDataStore {
           semester: createdDoc.semester,
           section: createdDoc.section,
           academicBatch: createdDoc.academicBatch,
+          source: (createdDoc.source as StudentRecord['source']) ?? undefined,
           createdAt: now,
           updatedAt: now,
         },
@@ -417,8 +415,9 @@ class AcademicDataStore {
         department: input.department || prev.department,
         year: input.year || prev.year,
         semester: input.semester || prev.semester,
-        section: input.section || prev.section,
+        section: input.section !== undefined ? input.section : prev.section,
         academicBatch: input.academicBatch || prev.academicBatch,
+        source: input.source && input.source !== 'dataset' ? input.source : prev.source,
         updatedAt: now,
       };
       this.db.students[idx] = updated;
@@ -439,8 +438,9 @@ class AcademicDataStore {
       department: input.department || 'COMPUTER SCIENCE AND ENGINEERING',
       year: input.year || 'III',
       semester: input.semester || 'I',
-      section: input.section || 'III',
+      section: input.section !== undefined ? input.section : '',
       academicBatch: input.academicBatch || batchYear,
+      source: input.source || 'dataset',
       createdAt: now,
       updatedAt: now,
     };
@@ -484,7 +484,7 @@ class AcademicDataStore {
         ? { hallTicketNo: { $in: htList } }
         : {};
       const projection = opts?.forEvaluation
-        ? 'hallTicketNo assessmentName subjectCode subjectName marksObtained maxMarks status rawValue suppliedPercentage'
+        ? 'hallTicketNo assessmentName subjectCode subjectName marksObtained maxMarks status rawValue suppliedTotalObtained suppliedTotalMax suppliedPercentage semester section year department uploadFileId'
         : '-__v';
       const docs = await AcademicRecordModel.find(query).select(projection).lean();
       return docs.map((d) => ({
@@ -628,7 +628,7 @@ class AcademicDataStore {
         ? { hallTicketNo: { $in: htList } }
         : {};
       const projection = opts?.forEvaluation
-        ? 'hallTicketNo assessmentName subjectCode subjectName marksObtained maxMarks status rawValue suppliedPercentage'
+        ? 'hallTicketNo assessmentName subjectCode subjectName marksObtained maxMarks status rawValue suppliedTotalObtained suppliedTotalMax suppliedPercentage semester section year department uploadFileId'
         : '-__v';
       const docs = await AssignmentRecordModel.find(query).select(projection).lean();
       return docs.map((d) => ({
@@ -772,7 +772,7 @@ class AcademicDataStore {
         ? { hallTicketNo: { $in: htList } }
         : {};
       const projection = opts?.forEvaluation
-        ? 'hallTicketNo attendancePeriod subjectCode subjectName classesAttended bracketedValue totalClasses status rawValue hasBracketedValue suppliedTotalAttended suppliedTotalClasses suppliedPercentage'
+        ? 'hallTicketNo attendancePeriod subjectCode subjectName classesAttended bracketedValue totalClasses status rawValue hasBracketedValue verificationFlagged discrepancyFlag discrepancyNote suppliedTotalAttended suppliedTotalClasses suppliedPercentage semester section year department uploadFileId'
         : '-__v';
       const docs = await AttendanceRecordModel.find(query).select(projection).lean();
       return docs.map((d) => ({
@@ -1008,14 +1008,18 @@ class AcademicDataStore {
       const executeDelete = async (session?: mongoose.ClientSession) => {
         const opt = session ? { session } : {};
         let deletedRecordsCount = 0;
+        let affectedHts: string[] = [];
 
         if (file.category === 'descriptive') {
+          affectedHts = (await AcademicRecordModel.distinct('hallTicketNo', { uploadFileId: id })) as string[];
           const res = await AcademicRecordModel.deleteMany({ uploadFileId: id }, opt);
           deletedRecordsCount = res.deletedCount ?? 0;
         } else if (file.category === 'assignments') {
+          affectedHts = (await AssignmentRecordModel.distinct('hallTicketNo', { uploadFileId: id })) as string[];
           const res = await AssignmentRecordModel.deleteMany({ uploadFileId: id }, opt);
           deletedRecordsCount = res.deletedCount ?? 0;
         } else if (file.category === 'attendance') {
+          affectedHts = (await AttendanceRecordModel.distinct('hallTicketNo', { uploadFileId: id })) as string[];
           const res = await AttendanceRecordModel.deleteMany({ uploadFileId: id }, opt);
           deletedRecordsCount = res.deletedCount ?? 0;
         }
@@ -1023,6 +1027,40 @@ class AcademicDataStore {
         const fileRes = await UploadedFileModel.deleteOne({ _id: id }, opt);
         if ((fileRes.deletedCount ?? 0) === 0) {
           throw new Error('Dataset record could not be deleted or was already removed.');
+        }
+
+        // Remove dataset-auto-created StudentModel records that no longer have any active
+        // dataset records and are not linked to a registered student account or manual/master entry
+        if (affectedHts.length > 0) {
+          const [remDesc, remAssign, remAtt, registeredUsers] = await Promise.all([
+            AcademicRecordModel.distinct('hallTicketNo', { hallTicketNo: { $in: affectedHts } }, opt),
+            AssignmentRecordModel.distinct('hallTicketNo', { hallTicketNo: { $in: affectedHts } }, opt),
+            AttendanceRecordModel.distinct('hallTicketNo', { hallTicketNo: { $in: affectedHts } }, opt),
+            UserModel.distinct('hallTicketNo', { role: 'student', hallTicketNo: { $in: affectedHts } }),
+          ]);
+          const keepSet = new Set<string>([
+            ...(remDesc as string[]),
+            ...(remAssign as string[]),
+            ...(remAtt as string[]),
+            ...(registeredUsers as string[]).filter(Boolean),
+          ]);
+          const orphanHts = affectedHts.filter((ht) => !keepSet.has(ht));
+          if (orphanHts.length > 0) {
+            await StudentModel.deleteMany(
+              {
+                hallTicketNo: { $in: orphanHts },
+                $or: [
+                  { source: 'dataset' },
+                  {
+                    source: { $exists: false },
+                    fullName: { $in: [null, ''] },
+                    email: { $in: [null, ''] },
+                  },
+                ],
+              },
+              opt
+            );
+          }
         }
         return deletedRecordsCount;
       };
@@ -1057,18 +1095,40 @@ class AcademicDataStore {
     const prevAssignments = this.db.assignmentRecords;
     const prevAttendance = this.db.attendanceRecords;
     const prevFiles = this.db.uploadedFiles;
+    const prevStudents = this.db.students;
 
     try {
       let deletedRecordsCount = 0;
+      const affectedHts = new Set<string>();
       if (file.category === 'descriptive') {
+        for (const r of prevAcademic) if (r.uploadFileId === id) affectedHts.add(r.hallTicketNo);
         this.db.academicRecords = prevAcademic.filter((r) => r.uploadFileId !== id);
         deletedRecordsCount = prevAcademic.length - this.db.academicRecords.length;
       } else if (file.category === 'assignments') {
+        for (const r of prevAssignments) if (r.uploadFileId === id) affectedHts.add(r.hallTicketNo);
         this.db.assignmentRecords = prevAssignments.filter((r) => r.uploadFileId !== id);
         deletedRecordsCount = prevAssignments.length - this.db.assignmentRecords.length;
       } else if (file.category === 'attendance') {
+        for (const r of prevAttendance) if (r.uploadFileId === id) affectedHts.add(r.hallTicketNo);
         this.db.attendanceRecords = prevAttendance.filter((r) => r.uploadFileId !== id);
         deletedRecordsCount = prevAttendance.length - this.db.attendanceRecords.length;
+      }
+
+      if (affectedHts.size > 0) {
+        const activeAfter = new Set<string>();
+        for (const r of this.db.academicRecords) activeAfter.add(r.hallTicketNo);
+        for (const r of this.db.assignmentRecords) activeAfter.add(r.hallTicketNo);
+        for (const r of this.db.attendanceRecords) activeAfter.add(r.hallTicketNo);
+        for (const u of this.db.users) {
+          if (u.role === 'student' && u.hallTicketNo) activeAfter.add(u.hallTicketNo);
+        }
+        this.db.students = prevStudents.filter((s) => {
+          if (!affectedHts.has(s.hallTicketNo)) return true;
+          if (activeAfter.has(s.hallTicketNo)) return true;
+          const isDatasetOnly =
+            s.source === 'dataset' || (!s.source && !s.fullName && !s.email);
+          return !isDatasetOnly;
+        });
       }
 
       this.db.uploadedFiles = prevFiles.filter((f) => f.id !== id);
@@ -1080,6 +1140,7 @@ class AcademicDataStore {
       this.db.assignmentRecords = prevAssignments;
       this.db.attendanceRecords = prevAttendance;
       this.db.uploadedFiles = prevFiles;
+      this.db.students = prevStudents;
       this.rebuildLocalIndexes();
       throw err;
     }

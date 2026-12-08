@@ -1,5 +1,5 @@
-import { AlertTriangle, Clock, Loader2, RefreshCw, Sparkles } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, Clock, Loader2, RefreshCw, Search, Sparkles } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -9,16 +9,26 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { ValidationWarningBadge } from '../components/ValidationWarningBadge.tsx';
 import { api } from '../lib/api.ts';
 import type {
   AppSettings,
   ClassAnalyticsSummary,
   PerformanceReportRecord,
+  StudentPerformanceEvaluation,
 } from '../types/academic.ts';
 import { ClassReportViewer } from './AIReportsPages.tsx';
+import { categoryTextClass } from './TeacherDashboardPage.tsx';
 
-export function ClassAnalyticsPage() {
+export function ClassAnalyticsPage({
+  onOpenStudent,
+}: {
+  onOpenStudent?: (hallTicketNo: string) => void;
+}) {
   const [analytics, setAnalytics] = useState<ClassAnalyticsSummary | null>(null);
+  const [evaluations, setEvaluations] = useState<StudentPerformanceEvaluation[]>([]);
+  const [studentSearch, setStudentSearch] = useState('');
+  const [showAllStudents, setShowAllStudents] = useState(false);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [classReport, setClassReport] = useState<PerformanceReportRecord | null>(null);
   const [loading, setLoading] = useState(true);
@@ -39,6 +49,7 @@ export function ClassAnalyticsPage() {
       .getClassAnalytics({ bypassCache })
       .then((perfRes) => {
         setAnalytics(perfRes.analytics);
+        setEvaluations(perfRes.evaluations ?? []);
         setSettings(perfRes.settings);
       })
       .catch((err) =>
@@ -110,6 +121,18 @@ export function ClassAnalyticsPage() {
       setGenerating(false);
     }
   };
+
+  const filteredStudents = useMemo(() => {
+    const q = studentSearch.trim().toLowerCase();
+    if (!q) return evaluations;
+    return evaluations.filter(
+      (ev) =>
+        ev.student.hallTicketNo.toLowerCase().includes(q) ||
+        (ev.student.fullName || '').toLowerCase().includes(q) ||
+        (ev.student.section || '').toLowerCase().includes(q) ||
+        (ev.validationStatus || '').toLowerCase().includes(q)
+    );
+  }, [evaluations, studentSearch]);
 
   if (loading) {
     return (
@@ -348,6 +371,102 @@ export function ClassAnalyticsPage() {
           </div>
         </div>
       </section>
+
+      {/* Student Analytics & Validation Table */}
+      {evaluations.length > 0 && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#0C1B3A]">
+                Student Analytics Table ({filteredStudents.length})
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Unique active students ({analytics.totalStudents}) · {analytics.validStudentCount ?? 0} Valid · {analytics.incompleteCount} Incomplete · {analytics.flaggedStudentCount ?? 0} Flagged
+              </p>
+            </div>
+            <div className="relative w-full sm:w-64">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={studentSearch}
+                onChange={(e) => setStudentSearch(e.target.value)}
+                placeholder="Search Hall Ticket, section, status..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-[#1D4ED8]"
+              />
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <tr>
+                  <th className="py-2.5 px-4">Hall Ticket No</th>
+                  <th className="py-2.5 px-3">Section</th>
+                  <th className="py-2.5 px-3 text-right">Descriptive %</th>
+                  <th className="py-2.5 px-3 text-right">Assignment %</th>
+                  <th className="py-2.5 px-3 text-right">Attendance %</th>
+                  <th className="py-2.5 px-3 text-right">Overall</th>
+                  <th className="py-2.5 px-3">Category</th>
+                  <th className="py-2.5 px-4">Validation</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {(showAllStudents ? filteredStudents : filteredStudents.slice(0, 20)).map((ev) => (
+                  <tr
+                    key={ev.student.hallTicketNo}
+                    onClick={() => onOpenStudent?.(ev.student.hallTicketNo)}
+                    className={`hover:bg-slate-50 ${onOpenStudent ? 'cursor-pointer' : ''}`}
+                  >
+                    <td className="py-2.5 px-4">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-semibold text-[#0C1B3A]">
+                          {ev.student.hallTicketNo}
+                        </span>
+                        <ValidationWarningBadge evaluation={ev} />
+                      </div>
+                      {ev.student.fullName && (
+                        <div className="text-[11px] text-slate-500">{ev.student.fullName}</div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-slate-600">
+                      {ev.student.section || 'Missing'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {ev.descriptive.percentage !== null ? `${ev.descriptive.percentage}%` : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {ev.assignment.percentage !== null ? `${ev.assignment.percentage}%` : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {ev.attendance.percentage !== null ? `${ev.attendance.percentage}%` : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#0C1B3A] tabular-nums">
+                      {ev.overallScore !== null ? `${ev.overallScore}%` : '—'}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <span className={categoryTextClass(ev.category)}>{ev.category}</span>
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-600">
+                      {ev.validationStatus ?? (ev.isIncomplete ? 'Incomplete' : 'Valid')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {filteredStudents.length > 20 && (
+            <div className="p-3 border-t border-slate-100 text-center bg-slate-50/60">
+              <button
+                type="button"
+                onClick={() => setShowAllStudents((v) => !v)}
+                className="text-xs font-semibold text-[#1D4ED8] hover:underline cursor-pointer"
+              >
+                {showAllStudents ? 'Show first 20 students' : `Show all ${filteredStudents.length} students`}
+              </button>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Class-Level AI Summary */}
       {loadingReport ? (

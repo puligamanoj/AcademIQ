@@ -126,7 +126,11 @@ export function DataImportPages({
       setDatasetToRemove(null);
       setStatusMessage({
         type: 'success',
-        text: `Removed dataset "${target.originalFileName}" (${target.assessmentName}) and ${res.deletedRecordsCount} associated record(s). Unrelated datasets and student/teacher accounts remain intact.`,
+        text: `Removed dataset "${target.originalFileName}" (${target.assessmentName}) and ${res.deletedRecordsCount} associated record(s).${
+          typeof res.remainingTotalStudents === 'number'
+            ? ` Active Total Students updated to ${res.remainingTotalStudents}.`
+            : ''
+        } Student login accounts and unrelated datasets remain intact.`,
       });
       loadHistory();
       onImportComplete();
@@ -263,11 +267,18 @@ export function DataImportPages({
       setActivePreview(null);
       setEditableColumns([]);
       setEditableMeta(null);
+      const extraFlags: string[] = [];
+      if (res.sectionConflictsCount && res.sectionConflictsCount > 0) {
+        extraFlags.push(`${res.sectionConflictsCount} cross-dataset section conflict(s) flagged for review`);
+      }
+      if (res.missingSectionCount && res.missingSectionCount > 0) {
+        extraFlags.push(`${res.missingSectionCount} row(s) missing section info`);
+      }
       setStatusMessage({
         type: 'success',
         text: `Import confirmed: ${res.recordsInserted} records saved (${res.studentsMatched} matched existing students, ${res.studentsCreated} new students${
           res.recordsSkipped > 0 ? `, ${res.recordsSkipped} duplicates skipped` : ''
-        }).`,
+        })${extraFlags.length > 0 ? `. Review notice: ${extraFlags.join('; ')}.` : '.'}`,
       });
       loadHistory();
       onImportComplete();
@@ -584,6 +595,8 @@ export function DataImportPages({
                           >
                             <option value="serial">Serial No</option>
                             <option value="student_id">Student Identifier (Hall Ticket)</option>
+                            <option value="section">Section</option>
+                            <option value="semester">Semester</option>
                             <option value="subject">Subject Column</option>
                             <option value="total">Supplied Total</option>
                             <option value="percentage">Supplied Percentage</option>
@@ -897,6 +910,7 @@ function PreviewTableBlock({ preview }: { preview: ParsedDatasetPreview }) {
             <tr>
               <th className="py-2.5 px-3">#</th>
               <th className="py-2.5 px-3">Hall Ticket No</th>
+              <th className="py-2.5 px-3">Section</th>
               {subjectCols.map((c) => (
                 <th key={c.subjectCode || c.sourceHeader} className="py-2.5 px-2.5 text-right whitespace-nowrap">
                   <div>{c.subjectName}</div>
@@ -914,6 +928,13 @@ function PreviewTableBlock({ preview }: { preview: ParsedDatasetPreview }) {
                 <td className="py-2 px-3 font-mono text-slate-400 tabular-nums">{row.rowIndex}</td>
                 <td className="py-2 px-3 font-mono font-semibold text-[#0C1B3A] tabular-nums whitespace-nowrap">
                   {row.hallTicketNo}
+                </td>
+                <td className="py-2 px-3 font-mono whitespace-nowrap">
+                  {row.section ? (
+                    <span className="text-slate-700">{row.section}</span>
+                  ) : (
+                    <span className="text-amber-700 font-medium">Missing</span>
+                  )}
                 </td>
                 {subjectCols.map((c) => {
                   const code = (c.subjectCode || '').toUpperCase();

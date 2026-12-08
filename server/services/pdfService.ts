@@ -4,7 +4,10 @@ import type {
   AppSettings,
   ClassAIReportContent,
   ClassAnalyticsSummary,
+  EvaluationWeights,
   PerformanceReportRecord,
+  SectionReviewIssue,
+  SectionSemesterSummary,
   StudentAIReportContent,
   StudentPerformanceEvaluation,
 } from '../../src/types/academic.ts';
@@ -216,6 +219,44 @@ export function buildStudentReportPdfBuffer(
 
   y = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40;
   y += 8;
+
+  if (evaluation.semesterBreakdown && evaluation.semesterBreakdown.length > 0) {
+    for (const sem of evaluation.semesterBreakdown) {
+      y = ensureSpace(doc, y, 28);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(12, 27, 58);
+      doc.text(
+        `Semester ${sem.semester}${sem.year ? ` (Year ${sem.year})` : ''} — Subject-Wise Marks & Attendance`,
+        14,
+        y
+      );
+      y += 3;
+      autoTable(doc, {
+        startY: y,
+        theme: 'striped',
+        styles: { fontSize: 8, cellPadding: 2 },
+        headStyles: { fillColor: [30, 58, 138], textColor: [255, 255, 255] },
+        head: [['Code', 'Subject', 'Descriptive', 'Assignment', 'Attendance', 'Flags']],
+        body: sem.subjects.map((s) => [
+          s.subjectCode,
+          s.subjectName,
+          s.descriptive
+            ? s.descriptive.status === 'absent'
+              ? 'Absent (A)'
+              : `${s.descriptive.obtained}/${s.descriptive.max} (${s.descriptive.percentage}%)`
+            : 'Missing (-)',
+          s.assignment
+            ? `${s.assignment.obtained}/${s.assignment.max} (${s.assignment.percentage}%)`
+            : 'Missing (-)',
+          s.attendance ? `${s.attendance.rawValue} (${s.attendance.percentage}%)` : 'Missing (-)',
+          s.flags.join('; ') || 'Nominal',
+        ]),
+      });
+      y = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 26;
+      y += 6;
+    }
+  }
 
   y = addSectionBlock(doc, y, '1. Student Academic Overview', ai.academicOverview);
   y = addSectionBlock(doc, y, '2. Descriptive Examination Analysis', ai.descriptiveAnalysis);
@@ -461,4 +502,294 @@ export function getOrBuildStudentReportPdf(
   settings: AppSettings
 ): { buffer: Buffer; cacheHit: boolean; prepTimeMs: number } {
   return getOrBuildReportPdf(report, settings);
+}
+
+function buildStudentShortRecommendation(ev: StudentPerformanceEvaluation): string {
+  const notes: string[] = [];
+  if (ev.descriptive.absentSubjects.length > 0) {
+    notes.push(`Absent: ${ev.descriptive.absentSubjects.join(', ')}`);
+  }
+  if (ev.insights.weakSubjects.length > 0) {
+    notes.push(`Review desc: ${ev.insights.weakSubjects.slice(0, 2).join(', ')}`);
+  }
+  if (ev.insights.lowAttendanceSubjects.length > 0) {
+    notes.push(`Low att (<75%): ${ev.insights.lowAttendanceSubjects.slice(0, 2).join(', ')}`);
+  } else if (ev.attendance.percentage !== null && ev.attendance.percentage < 75) {
+    notes.push(`Overall att ${ev.attendance.percentage}% (<75%)`);
+  }
+  if (ev.isIncomplete) {
+    notes.push(`Missing: ${ev.missingComponents.join(', ')}`);
+  }
+  if (notes.length === 0) {
+    return ev.overallScore !== null && ev.overallScore >= 80
+      ? 'Maintain strong performance'
+      : 'Continue regular revision & attendance';
+  }
+  return notes.join('; ');
+}
+
+/**
+ * Generates a consolidated A4 PDF Buffer strictly for a single selected section,
+ * containing section KPIs, semester-wise & subject-wise averages, academic analysis &
+ * recommendations, and individual student records strictly within that section.
+ */
+export function buildSectionConsolidatedPdfBuffer(params: {
+  sectionLabel: string;
+  analytics: ClassAnalyticsSummary;
+  evaluations: StudentPerformanceEvaluation[];
+  semesterSummaries: SectionSemesterSummary[];
+  recommendations: ClassAIReportContent;
+  sectionIssues: SectionReviewIssue[];
+  weights: EvaluationWeights;
+  generatedAt: string;
+  settings?: AppSettings;
+}): Buffer {
+  const {
+    sectionLabel,
+    analytics,
+    evaluations,
+    semesterSummaries,
+    recommendations,
+    sectionIssues,
+    weights,
+    generatedAt,
+    settings,
+  } = params;
+
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+
+  doc.setFillColor(12, 27, 58);
+  doc.rect(0, 0, 210, 30, 'F');
+
+  let textStartX = 14;
+  if (settings?.collegeLogoDataUrl) {
+    try {
+      doc.addImage(settings.collegeLogoDataUrl, 'PNG', 14, 5, 18, 18);
+      textStartX = 36;
+    } catch {
+      // Ignore logo decode failure
+    }
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13.5);
+  doc.setTextColor(255, 255, 255);
+  doc.text(settings?.collegeName || 'Academic Performance Evaluation Cell', textStartX, 12.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.setTextColor(203, 213, 225);
+  doc.text(
+    `${sectionLabel} — Consolidated Section Performance Report (${evaluations.length} Students)`,
+    textStartX,
+    19.5
+  );
+  doc.setFontSize(8);
+  doc.text(
+    `Generated: ${new Date(generatedAt).toLocaleString()}   |   Weights: Desc ${weights.descriptive}% / Assign ${weights.assignment}% / Att ${weights.attendance}%`,
+    textStartX,
+    25.5
+  );
+
+  let y = 37;
+
+  autoTable(doc, {
+    startY: y,
+    theme: 'grid',
+    styles: { fontSize: 8.5, cellPadding: 2.3 },
+    headStyles: { fillColor: [241, 245, 249], textColor: [12, 27, 58], fontStyle: 'bold' },
+    head: [['Section Metric', 'Value', 'Cohort Distribution / Risk', 'Value']],
+    body: [
+      ['Section', sectionLabel, 'Total Section Students', String(analytics.totalStudents)],
+      [
+        'Avg Descriptive %',
+        analytics.averageDescriptive !== null ? `${analytics.averageDescriptive}%` : 'N/A',
+        'Outstanding (>=90%)',
+        String(analytics.outstandingCount),
+      ],
+      [
+        'Avg Assignment %',
+        analytics.averageAssignment !== null ? `${analytics.averageAssignment}%` : 'N/A',
+        'Needs Support (<60%)',
+        String(analytics.requiresAttentionCount),
+      ],
+      [
+        'Avg Attendance %',
+        analytics.averageAttendance !== null ? `${analytics.averageAttendance}%` : 'N/A',
+        'Low Attendance (<75%)',
+        String(analytics.lowAttendanceCount),
+      ],
+      [
+        'Avg Overall Score',
+        analytics.averageOverall !== null ? `${analytics.averageOverall}%` : 'N/A',
+        'Incomplete Component Records',
+        String(analytics.incompleteCount),
+      ],
+    ],
+  });
+
+  y = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40;
+  y += 7;
+
+  if (sectionIssues.length > 0) {
+    y = addBulletList(
+      doc,
+      y,
+      'Section Data Verification Alerts (Requires Teacher Review)',
+      sectionIssues.slice(0, 15).map((iss) => `${iss.hallTicketNo}: ${iss.message}`)
+    );
+  }
+
+  for (const semItem of semesterSummaries) {
+    y = ensureSpace(doc, y, 28);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(12, 27, 58);
+    doc.text(
+      `Semester ${semItem.semester} — Subject-Wise Section Averages (${semItem.analytics.totalStudents} Students)`,
+      14,
+      y
+    );
+    y += 3;
+
+    autoTable(doc, {
+      startY: y,
+      theme: 'striped',
+      styles: { fontSize: 8.1, cellPadding: 2.1 },
+      headStyles: { fillColor: [19, 41, 82], textColor: [255, 255, 255] },
+      head: [['Code', 'Subject', 'Descriptive Avg', 'Assignment Avg', 'Attendance Avg', 'Addl. Att.']],
+      body: semItem.analytics.subjectAverages.map((s) => [
+        s.subjectCode,
+        s.subjectName,
+        s.descriptiveAvg !== null ? `${s.descriptiveAvg}% (n=${s.descriptiveCount})` : '-',
+        s.assignmentAvg !== null ? `${s.assignmentAvg}% (n=${s.assignmentCount})` : '-',
+        s.attendanceAvg !== null ? `${s.attendanceAvg}% (n=${s.attendanceCount})` : '-',
+        String(s.bracketedCount),
+      ]),
+    });
+    y = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 32;
+    y += 7;
+  }
+
+  y = addSectionBlock(doc, y, 'Academic Performance Analysis — Executive Overview', recommendations.executiveOverview);
+  y = addSectionBlock(doc, y, 'Descriptive Marks Analysis', recommendations.descriptiveSummary);
+  y = addSectionBlock(doc, y, 'Assignment Marks Analysis', recommendations.assignmentSummary);
+  y = addSectionBlock(doc, y, 'Attendance Analysis', recommendations.attendanceSummary);
+  y = addBulletList(doc, y, 'Section Strengths', recommendations.cohortStrengths);
+  y = addBulletList(doc, y, 'Intervention Priorities', recommendations.interventionPriorities);
+  y = addBulletList(doc, y, 'Faculty Recommendations', recommendations.facultyRecommendations);
+
+  y = ensureSpace(doc, y, 30);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(12, 27, 58);
+  doc.text(`${sectionLabel} — Consolidated Student Performance & Recommendations`, 14, y);
+  y += 3;
+
+  autoTable(doc, {
+    startY: y,
+    theme: 'grid',
+    styles: { fontSize: 7.4, cellPadding: 1.8, overflow: 'linebreak' },
+    headStyles: { fillColor: [19, 41, 82], textColor: [255, 255, 255] },
+    columnStyles: {
+      0: { cellWidth: 8 },
+      1: { cellWidth: 24 },
+      2: { cellWidth: 10 },
+      3: { cellWidth: 23 },
+      4: { cellWidth: 23 },
+      5: { cellWidth: 25 },
+      6: { cellWidth: 15 },
+      7: { cellWidth: 22 },
+      8: { cellWidth: 31 },
+    },
+    head: [[
+      '#',
+      'Hall Ticket',
+      'Sem',
+      'Descriptive',
+      'Assignment',
+      'Attendance',
+      'Overall',
+      'Category',
+      'Analysis / Recommendation',
+    ]],
+    body: evaluations.map((ev, idx) => [
+      String(idx + 1),
+      ev.student.fullName ? `${ev.student.hallTicketNo}\n${ev.student.fullName}` : ev.student.hallTicketNo,
+      ev.student.semester || '-',
+      ev.descriptive.available
+        ? `${ev.descriptive.obtained}/${ev.descriptive.max} (${ev.descriptive.percentage}%)`
+        : 'Missing',
+      ev.assignment.available
+        ? `${ev.assignment.obtained}/${ev.assignment.max} (${ev.assignment.percentage}%)`
+        : 'Missing',
+      ev.attendance.available
+        ? `${ev.attendance.withBracketAttended}/${ev.attendance.totalClasses} (${ev.attendance.percentage}%)`
+        : 'Missing',
+      ev.overallScore !== null ? `${ev.overallScore}%` : 'N/A',
+      ev.category,
+      buildStudentShortRecommendation(ev),
+    ]),
+  });
+
+  y = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40;
+  y += 8;
+
+  y = ensureSpace(doc, y, 28);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(12, 27, 58);
+  doc.text(`${sectionLabel} — Semester-Wise & Subject-Wise Student Breakdown`, 14, y);
+  y += 4;
+
+  const subjectRows: string[][] = [];
+  for (const ev of evaluations) {
+    const sems =
+      ev.semesterBreakdown && ev.semesterBreakdown.length > 0
+        ? ev.semesterBreakdown
+        : [{ semester: ev.student.semester || 'I', subjects: ev.subjects }];
+    for (const sem of sems) {
+      for (const subj of sem.subjects) {
+        subjectRows.push([
+          ev.student.hallTicketNo,
+          `Sem ${sem.semester}`,
+          `${subj.subjectName} (${subj.subjectCode})`,
+          subj.descriptive
+            ? subj.descriptive.status === 'absent'
+              ? 'Absent (A)'
+              : `${subj.descriptive.obtained}/${subj.descriptive.max} (${subj.descriptive.percentage}%)`
+            : '-',
+          subj.assignment
+            ? `${subj.assignment.obtained}/${subj.assignment.max} (${subj.assignment.percentage}%)`
+            : '-',
+          subj.attendance ? `${subj.attendance.rawValue} (${subj.attendance.percentage}%)` : '-',
+        ]);
+      }
+    }
+  }
+
+  if (subjectRows.length > 0) {
+    autoTable(doc, {
+      startY: y,
+      theme: 'striped',
+      styles: { fontSize: 7.2, cellPadding: 1.6 },
+      headStyles: { fillColor: [30, 58, 138], textColor: [255, 255, 255] },
+      head: [['Hall Ticket', 'Sem', 'Subject', 'Descriptive', 'Assignment', 'Attendance']],
+      body: subjectRows,
+    });
+  }
+
+  const pageCount = doc.getNumberOfPages();
+  for (let p = 1; p <= pageCount; p++) {
+    doc.setPage(p);
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `${sectionLabel} Consolidated Report — Strictly isolated to ${sectionLabel} records.   Page ${p} of ${pageCount}`,
+      14,
+      290
+    );
+  }
+
+  return Buffer.from(doc.output('arraybuffer'));
 }

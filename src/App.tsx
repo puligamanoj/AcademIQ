@@ -167,7 +167,14 @@ export default function App() {
       )}
 
       {effectivePage === 'students' && (
-        <StudentManagementPage onOpenStudent={handleOpenStudent} />
+        <StudentManagementPage
+          key={refreshTick}
+          onOpenStudent={handleOpenStudent}
+          onStudentsChanged={() => {
+            setRefreshTick((t) => t + 1);
+            loadBootstrap();
+          }}
+        />
       )}
 
       {(effectivePage === 'data-preview' ||
@@ -176,19 +183,24 @@ export default function App() {
         effectivePage === 'upload-attendance') && (
         <DataImportPages
           mode={effectivePage}
-          onImportComplete={() => setRefreshTick((t) => t + 1)}
+          onImportComplete={() => {
+            setRefreshTick((t) => t + 1);
+            loadBootstrap();
+          }}
           onNavigate={(p) => setPage(p)}
         />
       )}
 
       {effectivePage === 'performance-analysis' && (
-        <PerformanceAnalysisPage onOpenStudent={handleOpenStudent} />
+        <PerformanceAnalysisPage key={refreshTick} onOpenStudent={handleOpenStudent} />
       )}
 
-      {effectivePage === 'class-analytics' && <ClassAnalyticsPage />}
+      {effectivePage === 'class-analytics' && (
+        <ClassAnalyticsPage key={refreshTick} onOpenStudent={handleOpenStudent} />
+      )}
 
       {effectivePage === 'report-generation' && (
-        <AIReportGenerationPage onOpenStudent={handleOpenStudent} />
+        <AIReportGenerationPage key={refreshTick} onOpenStudent={handleOpenStudent} />
       )}
 
       {effectivePage === 'report-history' && (
