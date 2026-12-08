@@ -1,0 +1,6 @@
+{
+  "name": "AcademIQ — Student Performance Report System",
+  "description": "AI-powered academic performance evaluation and personalized report generation system for B.Tech descriptive marks, assignments, and attendance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
